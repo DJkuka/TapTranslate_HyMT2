@@ -213,10 +213,6 @@ public final class FloatingScreenshotButton {
                     ViewConfiguration.get(service).getScaledTouchSlop());
             camera.setOnClickListener(v ->
                     TranslationScreenshotManager.captureFromService(state.service));
-            camera.setOnLongClickListener(v -> {
-                TranslationScreenshotManager.calibrateCropFromService(state.service);
-                return true;
-            });
             camera.setContentDescription("Скриншот. Долгое нажатие: настроить границы обрезки");
             camera.setOnTouchListener((view, event) -> handleTouch(state, view, event));
 
@@ -237,6 +233,7 @@ public final class FloatingScreenshotButton {
             case MotionEvent.ACTION_DOWN:
                 state.downX = event.getRawX();
                 state.downY = event.getRawY();
+                state.downTime = event.getEventTime();
                 state.startX = state.params.x;
                 state.startY = state.params.y;
                 state.moved = false;
@@ -265,6 +262,8 @@ public final class FloatingScreenshotButton {
                             .putInt(KEY_X, state.params.x)
                             .putInt(KEY_Y, state.params.y)
                             .apply();
+                } else if (event.getEventTime() - state.downTime >= ViewConfiguration.getLongPressTimeout()) {
+                    TranslationScreenshotManager.calibrateCropFromService(state.service);
                 } else {
                     view.performClick();
                 }
@@ -383,6 +382,7 @@ public final class FloatingScreenshotButton {
         int screenHeight;
         float downX;
         float downY;
+        long downTime;
         int startX;
         int startY;
         boolean moved;
