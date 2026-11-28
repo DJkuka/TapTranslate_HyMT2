@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.WeakHashMap;
 
 /**
+ * Long-pressing the camera button starts manual top/bottom crop calibration.
  * Independent screenshot control in its own secure overlay window.
  * It never shares the host floating icon's touch target or gesture listener.
  */
