@@ -417,6 +417,7 @@ object TranslationScreenshotManager {
         }
     }
 
+    // Crop bounds are normalized to the captured image and stored per orientation.
     private data class CropProfile(
         val top: Float,
         val bottom: Float
