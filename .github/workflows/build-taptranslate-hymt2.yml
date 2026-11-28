@@ -583,3 +583,32 @@ jobs:
           path: build/out/TapTranslate_1.125_FontFit_AutoFill_HyMT2_Vulkan_unsigned.apk
           if-no-files-found: error
           retention-days: 14
+
+      # Publish only when the dedicated release marker is present in the push commit.
+      # Ordinary feature pushes on this branch continue to build artifacts only.
+      - name: Publish manual screenshot crop release
+        if: github.ref == 'refs/heads/floating-screenshot-button' && contains(github.event.head_commit.message, '[release-manual-crop]')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.125-manual-screenshot-crop
+          target_commitish: ${{ github.sha }}
+          name: TapTranslate 1.125 — Manual screenshot crop
+          body: |
+            Unsigned APK build with manual comic-page screenshot cropping.
+
+            - First screenshot opens the crop guide editor when no crop has been configured for the current orientation.
+            - Drag the upper and lower guides to the actual image boundaries.
+            - Saved crop bounds are retained separately for portrait and landscape orientation.
+            - Subsequent screenshots use the saved bounds, both with and without translated text.
+            - Long-press the floating camera button to adjust the crop again.
+
+            Source branch: floating-screenshot-button
+            Commit: ${{ github.sha }}
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: build/out/TapTranslate_1.125_FontFit_AutoFill_HyMT2_Vulkan_unsigned.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
