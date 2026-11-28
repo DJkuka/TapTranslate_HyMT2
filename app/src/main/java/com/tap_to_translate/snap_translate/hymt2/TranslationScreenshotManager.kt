@@ -4,19 +4,29 @@ import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.PixelFormat
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
-import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
-import android.view.WindowInsets
+import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
+import android.view.ContextThemeWrapper
 import com.tap_to_translate.snap_translate.hymt2.ocr.RtDetrLiveBridge
 import java.io.IOException
 import java.lang.ref.WeakReference
@@ -39,6 +49,12 @@ object TranslationScreenshotManager {
     private const val FORMAT_JPEG = "jpeg"
     private const val KEY_JPEG_QUALITY = "screenshot_jpeg_quality"
     private const val DEFAULT_JPEG_QUALITY = 92
+    private const val KEY_CROP_CONFIGURED_PORTRAIT = "manual_crop_configured_portrait"
+    private const val KEY_CROP_TOP_PORTRAIT = "manual_crop_top_portrait"
+    private const val KEY_CROP_BOTTOM_PORTRAIT = "manual_crop_bottom_portrait"
+    private const val KEY_CROP_CONFIGURED_LANDSCAPE = "manual_crop_configured_landscape"
+    private const val KEY_CROP_TOP_LANDSCAPE = "manual_crop_top_landscape"
+    private const val KEY_CROP_BOTTOM_LANDSCAPE = "manual_crop_bottom_landscape"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor { task ->
@@ -51,6 +67,7 @@ object TranslationScreenshotManager {
         val format: String,
         val jpegQuality: Int,
         val overlay: WeakReference<View>?,
+        val forceCropCalibration: Boolean,
         var timeout: Runnable? = null,
         @Volatile var timedOut: Boolean = false
     )
@@ -106,6 +123,16 @@ object TranslationScreenshotManager {
      */
     @JvmStatic
     fun captureFromService(service: Any) {
+        captureFromServiceInternal(service, false)
+    }
+
+    /** Long-press action: capture a frame and reopen the manual crop guides. */
+    @JvmStatic
+    fun calibrateCropFromService(service: Any) {
+        captureFromServiceInternal(service, true)
+    }
+
+    private fun captureFromServiceInternal(service: Any, forceCropCalibration: Boolean) {
         val context = service as? Context
         if (context == null) {
             toast(null, "Не удалось получить службу перевода")
@@ -142,7 +169,8 @@ object TranslationScreenshotManager {
                 Uri.parse(treeValue),
                 prefs.getString(KEY_FORMAT, FORMAT_PNG) ?: FORMAT_PNG,
                 prefs.getInt(KEY_JPEG_QUALITY, DEFAULT_JPEG_QUALITY).coerceIn(50, 100),
-                activeOverlay
+                activeOverlay,
+                forceCropCalibration
             )
             synchronized(pendingCaptures) {
                 pendingCaptures[service] = request
@@ -238,7 +266,24 @@ object TranslationScreenshotManager {
                         it.visibility == View.VISIBLE && it.width > 0 && it.height > 0
                     }
 
-                output = composeFrame(overlay?.context ?: request.context, snapshot, textLayer, overlay)
+                val fullFrame = composeFullFrame(snapshot, textLayer)
+                val landscape = fullFrame.width >= fullFrame.height
+                if (request.forceCropCalibration ||
+                    !hasCropProfile(request.context, landscape)
+                ) {
+                    // First use, or a deliberate long-press, opens the two-guide
+                    // editor. The full composite is transferred to that editor.
+                    val opened = showManualCropEditor(request, fullFrame, landscape)
+                    if (!opened) {
+                        if (!fullFrame.isRecycled) fullFrame.recycle()
+                        throw IOException("Не удалось открыть настройку границ обрезки")
+                    }
+                    output = null
+                    return@Runnable
+                }
+
+                output = applyManualCrop(request.context, fullFrame, landscape)
+                if (!fullFrame.isRecycled && output !== fullFrame) fullFrame.recycle()
                 val prepared = output
                     ?: throw IOException("Не удалось собрать изображение")
                 ioExecutor.execute {
@@ -372,164 +417,62 @@ object TranslationScreenshotManager {
         }
     }
 
-    /**
-     * Returns the visible system-bar insets in the same pixel coordinate space
-     * as the MediaProjection frame. Insets are read at capture time so rotation
-     * and the current navigation mode are respected.
-     *
-     * Android 11+ exposes status/navigation insets separately. Older versions
-     * keep the previous full-frame behavior instead of guessing bar dimensions.
-     */
-    private fun resolveSystemBarCrop(
-        context: Context,
-        overlayRoot: View?,
-        frameWidth: Int,
-        frameHeight: Int
-    ): Rect {
-        val fullFrame = Rect(0, 0, frameWidth, frameHeight)
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return fullFrame
+    private data class CropProfile(
+        val top: Float,
+        val bottom: Float
+    )
 
-        return try {
-            // Use the context and WindowInsets of the actual attached overlay.
-            // applicationContext has no window of its own and can report zero
-            // insets even while the display contains system bars.
-            val windowContext = overlayRoot?.context ?: context
-            val windowManager = windowContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-                ?: return fullFrame
-            val metrics = windowManager.currentWindowMetrics
-            val systemBars = WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
-            val metricWindowInsets = metrics.windowInsets
-            val metricVisible = metricWindowInsets.getInsets(systemBars)
-            val metricStable = metricWindowInsets.getInsetsIgnoringVisibility(systemBars)
-
-            val rootInsets = overlayRoot?.rootWindowInsets
-            val rootVisible = rootInsets?.getInsets(systemBars)
-            val rootStable = rootInsets?.getInsetsIgnoringVisibility(systemBars)
-
-            // Include stable insets as well as visible ones. Transient/immersive
-            // bar visibility must not make a reserved black system strip survive.
-            var leftInset = maxOf(
-                metricVisible.left, metricStable.left,
-                rootVisible?.left ?: 0, rootStable?.left ?: 0
-            )
-            var topInset = maxOf(
-                metricVisible.top, metricStable.top,
-                rootVisible?.top ?: 0, rootStable?.top ?: 0
-            )
-            var rightInset = maxOf(
-                metricVisible.right, metricStable.right,
-                rootVisible?.right ?: 0, rootStable?.right ?: 0
-            )
-            var bottomInset = maxOf(
-                metricVisible.bottom, metricStable.bottom,
-                rootVisible?.bottom ?: 0, rootStable?.bottom ?: 0
-            )
-
-            val displayMetrics = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            (overlayRoot?.display ?: windowManager.defaultDisplay).getRealMetrics(displayMetrics)
-
-            val referenceWidth = displayMetrics.widthPixels
-                .takeIf { it > 0 } ?: metrics.bounds.width()
-            val referenceHeight = displayMetrics.heightPixels
-                .takeIf { it > 0 } ?: metrics.bounds.height()
-            if (referenceWidth <= 0 || referenceHeight <= 0) return fullFrame
-
-            // A few vendor overlay windows return empty WindowInsets. Use the
-            // framework's own system-bar dimensions as a guarded fallback.
-            var resourceFallback = false
-            if (leftInset == 0 && topInset == 0 && rightInset == 0 && bottomInset == 0) {
-                val systemResources = android.content.res.Resources.getSystem()
-                fun systemDimension(name: String): Int {
-                    val id = systemResources.getIdentifier(name, "dimen", "android")
-                    return if (id != 0) {
-                        try { systemResources.getDimensionPixelSize(id).coerceAtLeast(0) }
-                        catch (_: Throwable) { 0 }
-                    } else 0
-                }
-
-                topInset = systemDimension("status_bar_height")
-                val navBottom = systemDimension("navigation_bar_height")
-                val navLandscape = systemDimension("navigation_bar_height_landscape")
-                bottomInset = maxOf(navBottom, navLandscape)
-                // Some landscape devices put the navigation bar on the right edge.
-                val navWidth = systemDimension("navigation_bar_width")
-                if (referenceWidth > referenceHeight && navBottom == 0 && navLandscape == 0 && navWidth > 0) {
-                    rightInset = navWidth
-                }
-                resourceFallback = topInset > 0 || bottomInset > 0 || rightInset > 0
-            }
-
-            if (leftInset == 0 && topInset == 0 && rightInset == 0 && bottomInset == 0) {
-                Log.w(
-                    TAG,
-                    "No system-bar insets available; keeping full frame " +
-                        "frame=${frameWidth}x${frameHeight} display=${referenceWidth}x${referenceHeight}"
-                )
-                return fullFrame
-            }
-
-            val scaleX = frameWidth.toFloat() / referenceWidth.toFloat()
-            val scaleY = frameHeight.toFloat() / referenceHeight.toFloat()
-            val left = (leftInset * scaleX).toInt().coerceIn(0, frameWidth)
-            val top = (topInset * scaleY).toInt().coerceIn(0, frameHeight)
-            val right = (rightInset * scaleX).toInt().coerceIn(0, frameWidth)
-            val bottom = (bottomInset * scaleY).toInt().coerceIn(0, frameHeight)
-
-            val crop = Rect(
-                left,
-                top,
-                (frameWidth - right).coerceAtLeast(left),
-                (frameHeight - bottom).coerceAtLeast(top)
-            )
-            if (crop.width() < 1 || crop.height() < 1) {
-                Log.w(TAG, "System-bar crop would remove the full frame; keeping original screenshot")
-                return fullFrame
-            }
-
-            Log.i(
-                TAG,
-                "Cropping system bars: left=$left top=$top right=$right bottom=$bottom " +
-                    "fallback=$resourceFallback frame=${frameWidth}x${frameHeight} " +
-                    "display=${referenceWidth}x${referenceHeight}"
-            )
-            crop
-        } catch (t: Throwable) {
-            Log.w(TAG, "Could not resolve system-bar insets; keeping full screenshot frame", t)
-            fullFrame
+    private fun cropKeys(landscape: Boolean): Triple<String, String, String> =
+        if (landscape) {
+            Triple(KEY_CROP_CONFIGURED_LANDSCAPE, KEY_CROP_TOP_LANDSCAPE, KEY_CROP_BOTTOM_LANDSCAPE)
+        } else {
+            Triple(KEY_CROP_CONFIGURED_PORTRAIT, KEY_CROP_TOP_PORTRAIT, KEY_CROP_BOTTOM_PORTRAIT)
         }
+
+    private fun hasCropProfile(context: Context, landscape: Boolean): Boolean {
+        val keys = cropKeys(landscape)
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(keys.first, false)
     }
 
-    private fun composeFrame(context: Context, source: Bitmap, textLayer: View?, overlayRoot: View?): Bitmap {
-        // ImageReader may reuse the host bitmap while the next frame is arriving.
-        // Work from an immutable snapshot to avoid a partially updated screenshot.
+    private fun readCropProfile(context: Context, landscape: Boolean): CropProfile {
+        val keys = cropKeys(landscape)
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val top = prefs.getFloat(keys.second, 0f).coerceIn(0f, 0.95f)
+        val bottom = prefs.getFloat(keys.third, 1f).coerceIn(top + 0.05f, 1f)
+        return CropProfile(top, bottom)
+    }
+
+    private fun saveCropProfile(context: Context, landscape: Boolean, profile: CropProfile) {
+        val keys = cropKeys(landscape)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(keys.first, true)
+            .putFloat(keys.second, profile.top.coerceIn(0f, 0.95f))
+            .putFloat(keys.third, profile.bottom.coerceIn(profile.top + 0.05f, 1f))
+            .apply()
+        Log.i(TAG, "Saved manual crop profile: landscape=$landscape top=${profile.top} bottom=${profile.bottom}")
+    }
+
+    /** Compose the raw frame and translated text before applying saved crop bounds. */
+    private fun composeFullFrame(source: Bitmap, textLayer: View?): Bitmap {
         val sourceCopy = source.copy(Bitmap.Config.ARGB_8888, false)
             ?: throw IOException("Не удалось скопировать исходный кадр")
         try {
             val width = readHostDimension("a", sourceCopy.width).coerceIn(1, sourceCopy.width)
             val height = readHostDimension("b", sourceCopy.height).coerceIn(1, sourceCopy.height)
-
-            val cropRect = resolveSystemBarCrop(context, overlayRoot, width, height)
-            val outputWidth = cropRect.width()
-            val outputHeight = cropRect.height()
-            val output = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
-            val destinationRect = Rect(0, 0, outputWidth, outputHeight)
+            val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(output)
             val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-            canvas.drawBitmap(
-                sourceCopy,
-                cropRect,
-                destinationRect,
-                bitmapPaint
-            )
+            val fullRect = Rect(0, 0, width, height)
+            canvas.drawBitmap(sourceCopy, Rect(0, 0, width, height), fullRect, bitmapPaint)
 
-            // Draw the translated text only when the host currently has a
-            // visible, measured translation layer. Otherwise keep the source
-            // image untouched (the floating button also works before OCR).
+            // The crop editor and normal capture both use the same composited
+            // frame, so the saved guides affect screenshots with or without OCR.
             if (textLayer != null) {
-                val overlay = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                val overlayBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                 try {
-                    val overlayCanvas = Canvas(overlay)
+                    val overlayCanvas = Canvas(overlayBitmap)
                     val position = IntArray(2)
                     textLayer.getLocationOnScreen(position)
                     overlayCanvas.save()
@@ -537,20 +480,307 @@ object TranslationScreenshotManager {
                     textLayer.draw(overlayCanvas)
                     overlayCanvas.restore()
 
-                    val clipped = RtDetrLiveBridge.clipBubbleOverlay(overlay, 0, 0)
+                    val clipped = RtDetrLiveBridge.clipBubbleOverlay(overlayBitmap, 0, 0)
                     Log.i(TAG, "Screenshot translation layer rendered; BubblePop masks applied=$clipped")
-                    // Apply the exact same crop as the source frame. Drawing the
-                    // overlay in full-frame coordinates first prevents translated
-                    // text from shifting when status/navigation bars are removed.
-                    canvas.drawBitmap(overlay, cropRect, destinationRect, bitmapPaint)
+                    canvas.drawBitmap(overlayBitmap, 0f, 0f, bitmapPaint)
                 } finally {
-                    if (!overlay.isRecycled) overlay.recycle()
+                    if (!overlayBitmap.isRecycled) overlayBitmap.recycle()
                 }
             }
-
             return output
         } finally {
             if (!sourceCopy.isRecycled) sourceCopy.recycle()
+        }
+    }
+
+    private fun cropBitmap(source: Bitmap, profile: CropProfile): Bitmap {
+        val top = (profile.top * source.height).toInt().coerceIn(0, source.height - 1)
+        val bottom = (profile.bottom * source.height).toInt().coerceIn(top + 1, source.height)
+        if (top == 0 && bottom == source.height) return source
+        return Bitmap.createBitmap(source, 0, top, source.width, bottom - top)
+    }
+
+    private fun applyManualCrop(context: Context, source: Bitmap, landscape: Boolean): Bitmap {
+        val profile = readCropProfile(context, landscape)
+        val cropped = cropBitmap(source, profile)
+        Log.i(
+            TAG,
+            "Applied manual crop: landscape=$landscape top=${profile.top} " +
+                "bottom=${profile.bottom} size=${cropped.width}x${cropped.height}"
+        )
+        return cropped
+    }
+
+    private fun dp(context: Context, value: Float): Int =
+        (value * context.resources.displayMetrics.density).toInt().coerceAtLeast(1)
+
+    private fun showManualCropEditor(
+        request: PendingCapture,
+        preview: Bitmap,
+        landscape: Boolean
+    ): Boolean {
+        val context = ContextThemeWrapper(request.context, android.R.style.Theme_Material_NoActionBar)
+        val manager = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            ?: return false
+        val initial = if (hasCropProfile(request.context, landscape)) {
+            readCropProfile(request.context, landscape)
+        } else {
+            CropProfile(0f, 1f)
+        }
+
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(dp(context, 12f), dp(context, 8f), dp(context, 12f), dp(context, 8f))
+        }
+        val heading = TextView(context).apply {
+            text = "Настройка границ скриншота"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(context, 4f), dp(context, 8f), dp(context, 4f), dp(context, 4f))
+        }
+        val hint = TextView(context).apply {
+            text = "Переместите верхнюю и нижнюю метки к границам изображения. Эти границы будут применяться к следующим снимкам."
+            setTextColor(0xFFDDDDDD.toInt())
+            textSize = 13f
+            setPadding(dp(context, 4f), dp(context, 2f), dp(context, 4f), dp(context, 8f))
+        }
+        root.addView(heading, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+        root.addView(hint, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+
+        val guides = CropGuidesView(context, preview, initial.top, initial.bottom)
+        root.addView(guides, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+
+        val actions = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(context, 8f), 0, dp(context, 4f))
+        }
+        val type = if (Build.VERSION.SDK_INT >= 26) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+        val layout = WindowManager.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            type,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_SECURE,
+            PixelFormat.OPAQUE
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            title = "TapTranslate manual screenshot crop"
+        }
+
+        var attached = false
+        var finished = false
+        fun closeEditor() {
+            if (finished) return
+            finished = true
+            if (attached) {
+                try {
+                    manager.removeView(root)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Could not close manual crop overlay", t)
+                }
+            }
+        }
+        fun cancelPreview() {
+            if (finished) return
+            closeEditor()
+            if (!preview.isRecycled) preview.recycle()
+            toast(request.context, "Настройка обрезки отменена")
+        }
+        fun savePreview() {
+            if (finished) return
+            val profile = guides.getProfile()
+            try {
+                saveCropProfile(request.context, landscape, profile)
+                val result = cropBitmap(preview, profile)
+                if (result !== preview && !preview.isRecycled) preview.recycle()
+                closeEditor()
+                ioExecutor.execute {
+                    saveToTree(
+                        request.context,
+                        result,
+                        request.treeUri,
+                        request.format,
+                        request.jpegQuality
+                    )
+                }
+                toast(request.context, "Границы сохранены. Применяю обрезку к снимкам")
+            } catch (t: Throwable) {
+                Log.e(TAG, "Could not save manually cropped screenshot", t)
+                toast(request.context, "Ошибка обрезки: ${t.message ?: "неизвестная ошибка"}")
+            }
+        }
+
+        fun addAction(label: String, weight: Float, action: () -> Unit) {
+            val button = Button(context).apply {
+                text = label
+                isAllCaps = false
+                setOnClickListener { action() }
+            }
+            actions.addView(button, LinearLayout.LayoutParams(0, dp(context, 48f), weight).apply {
+                marginStart = dp(context, 3f)
+                marginEnd = dp(context, 3f)
+            })
+        }
+        addAction("Сброс", 0.85f) { guides.setBounds(0f, 1f) }
+        addAction("Отмена", 1f) { cancelPreview() }
+        addAction("Сохранить", 1.2f) { savePreview() }
+        root.addView(actions, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+
+        return try {
+            manager.addView(root, layout)
+            attached = true
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "Could not attach manual crop overlay", t)
+            if (!preview.isRecycled) preview.recycle()
+            toast(request.context, "Не удалось открыть разметку границ: ${t.message ?: "ошибка"}")
+            false
+        }
+    }
+
+    private class CropGuidesView(
+        context: Context,
+        private val bitmap: Bitmap,
+        initialTop: Float,
+        initialBottom: Float
+    ) : View(context) {
+        private val density = resources.displayMetrics.density
+        private val imageRect = RectF()
+        private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val shadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x99000000.toInt() }
+        private val topPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF39D98A.toInt()
+            strokeWidth = 3.5f * density
+            style = Paint.Style.STROKE
+        }
+        private val bottomPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFFFC857.toInt()
+            strokeWidth = 3.5f * density
+            style = Paint.Style.STROKE
+        }
+        private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 12f * density
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+        }
+        private var top = initialTop.coerceIn(0f, 0.95f)
+        private var bottom = initialBottom.coerceIn(top + 0.05f, 1f)
+        private var dragTop = false
+        private var dragBottom = false
+        private val minGap = 0.12f
+        private val hitDistance = 44f * density
+
+        init {
+            isClickable = true
+            setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+        }
+
+        fun setBounds(newTop: Float, newBottom: Float) {
+            top = newTop.coerceIn(0f, 0.95f)
+            bottom = newBottom.coerceIn(top + minGap, 1f)
+            invalidate()
+        }
+
+        fun getProfile(): CropProfile = CropProfile(top, bottom)
+
+        private fun calculateImageRect(): RectF {
+            val availableWidth = (width - paddingLeft - paddingRight).toFloat().coerceAtLeast(1f)
+            val availableHeight = (height - paddingTop - paddingBottom).toFloat().coerceAtLeast(1f)
+            val scale = minOf(
+                availableWidth / bitmap.width.toFloat(),
+                availableHeight / bitmap.height.toFloat()
+            )
+            val imageWidth = bitmap.width * scale
+            val imageHeight = bitmap.height * scale
+            val left = paddingLeft + (availableWidth - imageWidth) / 2f
+            val topEdge = paddingTop + (availableHeight - imageHeight) / 2f
+            return RectF(left, topEdge, left + imageWidth, topEdge + imageHeight)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            canvas.drawColor(Color.BLACK)
+            val rect = calculateImageRect()
+            imageRect.set(rect)
+            canvas.drawBitmap(bitmap, null, rect, bitmapPaint)
+
+            val topY = rect.top + top * rect.height()
+            val bottomY = rect.top + bottom * rect.height()
+            canvas.drawRect(rect.left, rect.top, rect.right, topY, shadePaint)
+            canvas.drawRect(rect.left, bottomY, rect.right, rect.bottom, shadePaint)
+            canvas.drawLine(rect.left, topY, rect.right, topY, topPaint)
+            canvas.drawLine(rect.left, bottomY, rect.right, bottomY, bottomPaint)
+
+            val cx = rect.right - 22f * density
+            canvas.drawCircle(cx, topY, 12f * density, topPaint)
+            canvas.drawCircle(cx, bottomY, 12f * density, bottomPaint)
+            canvas.drawCircle(cx, topY, 5f * density, handlePaint)
+            canvas.drawCircle(cx, bottomY, 5f * density, handlePaint)
+            canvas.drawText("ВЕРХ", rect.left + 8f * density,
+                (topY - 8f * density).coerceAtLeast(rect.top + 18f * density), labelPaint)
+            canvas.drawText("НИЗ", rect.left + 8f * density,
+                (bottomY - 8f * density).coerceAtMost(rect.bottom - 6f * density), labelPaint)
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (!imageRect.contains(event.x, event.y)) return false
+                    val topY = imageRect.top + top * imageRect.height()
+                    val bottomY = imageRect.top + bottom * imageRect.height()
+                    val topDistance = kotlin.math.abs(event.y - topY)
+                    val bottomDistance = kotlin.math.abs(event.y - bottomY)
+                    if (minOf(topDistance, bottomDistance) > hitDistance) return false
+                    dragTop = topDistance <= bottomDistance
+                    dragBottom = !dragTop
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!dragTop && !dragBottom) return false
+                    val fraction = ((event.y - imageRect.top) / imageRect.height()).coerceIn(0f, 1f)
+                    if (dragTop) top = fraction.coerceIn(0f, bottom - minGap)
+                    if (dragBottom) bottom = fraction.coerceIn(top + minGap, 1f)
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val wasDragging = dragTop || dragBottom
+                    dragTop = false
+                    dragBottom = false
+                    if (wasDragging) performClick()
+                    return wasDragging
+                }
+            }
+            return false
+        }
+
+        override fun performClick(): Boolean {
+            super.performClick()
+            return true
         }
     }
 
