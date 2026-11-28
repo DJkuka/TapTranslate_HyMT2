@@ -212,6 +212,11 @@ public final class FloatingScreenshotButton {
                     ViewConfiguration.get(service).getScaledTouchSlop());
             camera.setOnClickListener(v ->
                     TranslationScreenshotManager.captureFromService(state.service));
+            camera.setOnLongClickListener(v -> {
+                TranslationScreenshotManager.calibrateCropFromService(state.service);
+                return true;
+            });
+            camera.setContentDescription("Скриншот. Долгое нажатие: настроить границы обрезки");
             camera.setOnTouchListener((view, event) -> handleTouch(state, view, event));
 
             manager.addView(camera, params);
