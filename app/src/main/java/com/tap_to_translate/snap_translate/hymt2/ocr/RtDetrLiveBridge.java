@@ -45,6 +45,9 @@ public final class RtDetrLiveBridge {
             Collections.synchronizedMap(new WeakHashMap<Object, PendingFrame>());
     private static final Map<Object, List<DetectedRegion>> ACTIVE_REGIONS =
             Collections.synchronizedMap(new WeakHashMap<Object, List<DetectedRegion>>());
+    // Exact most-recent accepted OCR frame; independent page editing must not pick
+    // an arbitrary (possibly stale) owner from the weak ACTIVE_REGIONS map.
+    private static volatile List<DetectedRegion> CURRENT_PAGE_MASK_SOURCE = Collections.emptyList();
     private static final Map<Object, Boolean> OVERLAY_IS_BUBBLE =
             Collections.synchronizedMap(new WeakHashMap<Object, Boolean>());
     private static final Map<Object, Boolean> OVERLAY_IS_FREE_TEXT =
@@ -321,7 +324,9 @@ public final class RtDetrLiveBridge {
             return;
         }
         synchronized (LOCK) {
-            ACTIVE_REGIONS.put(owner, new ArrayList<>(regions));
+            List<DetectedRegion> accepted = new ArrayList<>(regions);
+            ACTIVE_REGIONS.put(owner, accepted);
+            CURRENT_PAGE_MASK_SOURCE = accepted;
         }
         Log.i(TAG, "region association ready: regions=" + regions.size()
                 + " paddle=" + paddleEnabled + " bubblepop=" + pageMaskRequired);
@@ -1497,12 +1502,8 @@ public final class RtDetrLiveBridge {
     }
 
     private static List<DetectedRegion> getCurrentPageMaskSource() {
-        synchronized (LOCK) {
-            for (List<DetectedRegion> candidate : ACTIVE_REGIONS.values()) {
-                if (findPageBubbleMask(candidate) != null) return candidate;
-            }
-        }
-        return null;
+        List<DetectedRegion> current = CURRENT_PAGE_MASK_SOURCE;
+        return findPageBubbleMask(current) == null ? null : current;
     }
 
     private static boolean updatePageMaskForSource(
