@@ -6,6 +6,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
@@ -1404,12 +1405,33 @@ public final class TranslationRegionEditor {
 
         private void resetPreviewAndFit() {
             rebuildPreview();
-            Rect fitBounds = pageMode ? pageBounds : bubbleBounds;
-            post(() -> fitToBounds(fitBounds));
-            invalidate();
+            if (pageMode) {
+                // Full-page mode is an overlay on the already displayed page.
+                // Restore the host's original content transform and map the mask
+                // directly to the host content view's exact viewport.
+                restoreContentTransform();
+                zoomScale = 1f;
+                contentTranslateX = 0f;
+                contentTranslateY = 0f;
+                minZoom = maxZoom = 1f;
+                logPageViewport();
+                invalidate();
+            } else {
+                post(() -> fitToBounds(bubbleBounds));
+            }
         }
 
         private void fitToBounds(Rect bounds) {
+            if (pageMode) {
+                restoreContentTransform();
+                zoomScale = 1f;
+                contentTranslateX = 0f;
+                contentTranslateY = 0f;
+                minZoom = maxZoom = 1f;
+                logPageViewport();
+                invalidate();
+                return;
+            }
             if (bounds == null || getWidth() <= 0 || getHeight() <= 0) return;
             float margin = dp(getContext(), 24f);
             float viewportWidth = Math.max(1f, getWidth() - margin * 2f);
@@ -1432,12 +1454,56 @@ public final class TranslationRegionEditor {
         }
 
         private void applyContentTransform() {
+            // Only the selected-bubble scope zooms the host translation layer.
+            // Full-page scope must never move or scale the underlying content.
+            if (pageMode) return;
             state.content.setPivotX(0f);
             state.content.setPivotY(0f);
             state.content.setScaleX(zoomScale);
             state.content.setScaleY(zoomScale);
             state.content.setTranslationX(contentTranslateX);
             state.content.setTranslationY(contentTranslateY);
+        }
+
+        private float pageScaleX() {
+            return state.content.getWidth() / (float) Math.max(1, pageBounds.width());
+        }
+
+        private float pageScaleY() {
+            return state.content.getHeight() / (float) Math.max(1, pageBounds.height());
+        }
+
+        private void logPageViewport() {
+            Log.i(TAG, "BubblePop full-page viewport: mask="
+                    + pageBounds.width() + "x" + pageBounds.height()
+                    + " content=" + state.content.getWidth() + "x" + state.content.getHeight()
+                    + " contentOrigin=" + state.content.getLeft() + "," + state.content.getTop()
+                    + " contentScale=" + state.content.getScaleX() + "," + state.content.getScaleY()
+                    + " pageScale=" + pageScaleX() + "," + pageScaleY());
+        }
+
+        /** Convert editor-parent touch coordinates to original page-mask pixels. */
+        private float[] mapPageTouchToMask(float parentX, float parentY) {
+            if (state.content.getWidth() <= 0 || state.content.getHeight() <= 0) return null;
+            float[] point = {
+                    parentX - state.content.getLeft(),
+                    parentY - state.content.getTop()
+            };
+            Matrix inverse = new Matrix();
+            if (!state.content.getMatrix().invert(inverse)) return null;
+            inverse.mapPoints(point);
+            point[0] = pageBounds.left
+                    + point[0] * pageBounds.width() / (float) state.content.getWidth();
+            point[1] = pageBounds.top
+                    + point[1] * pageBounds.height() / (float) state.content.getHeight();
+            return point;
+        }
+
+        private float pageBrushRadius() {
+            float sx = pageScaleX() * Math.max(0.01f, Math.abs(state.content.getScaleX()));
+            float sy = pageScaleY() * Math.max(0.01f, Math.abs(state.content.getScaleY()));
+            float screenScale = (float) Math.sqrt(Math.max(0.0001f, sx * sy));
+            return Math.max(1f, dp(getContext(), brushDp) / screenScale);
         }
 
         void setOverlayHost(ViewGroup host) { overlayHost = host; }
@@ -1468,16 +1534,35 @@ public final class TranslationRegionEditor {
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             int imageSave = canvas.save();
-            canvas.translate(state.content.getLeft() + contentTranslateX,
-                    state.content.getTop() + contentTranslateY);
-            canvas.scale(zoomScale, zoomScale);
-            if (preview != null && !preview.isRecycled()) {
-                canvas.drawBitmap(preview, maskBounds.left, maskBounds.top, bitmapPaint);
-            }
-            canvas.drawRect(maskBounds, borderPaint);
-            if (cursorVisible) {
-                float radius = dp(getContext(), brushDp) / Math.max(0.05f, zoomScale);
-                canvas.drawCircle(cursorX, cursorY, radius, cursorPaint);
+            if (pageMode) {
+                // Map the complete source-frame mask into the unzoomed host
+                // content viewport. The comic image itself is not transformed.
+                canvas.translate(state.content.getLeft(), state.content.getTop());
+                canvas.concat(state.content.getMatrix());
+                float sx = pageScaleX();
+                float sy = pageScaleY();
+                canvas.scale(sx, sy);
+                canvas.translate(-pageBounds.left, -pageBounds.top);
+                if (preview != null && !preview.isRecycled()) {
+                    canvas.drawBitmap(preview, maskBounds.left, maskBounds.top, bitmapPaint);
+                }
+                canvas.drawRect(maskBounds, borderPaint);
+                if (cursorVisible) {
+                    canvas.drawCircle(cursorX, cursorY, pageBrushRadius(), cursorPaint);
+                }
+            } else {
+                // Preserve the proven single-bubble zoom behavior unchanged.
+                canvas.translate(state.content.getLeft() + contentTranslateX,
+                        state.content.getTop() + contentTranslateY);
+                canvas.scale(zoomScale, zoomScale);
+                if (preview != null && !preview.isRecycled()) {
+                    canvas.drawBitmap(preview, maskBounds.left, maskBounds.top, bitmapPaint);
+                }
+                canvas.drawRect(maskBounds, borderPaint);
+                if (cursorVisible) {
+                    float radius = dp(getContext(), brushDp) / Math.max(0.05f, zoomScale);
+                    canvas.drawCircle(cursorX, cursorY, radius, cursorPaint);
+                }
             }
             canvas.restoreToCount(imageSave);
             drawScopeControls(canvas);
@@ -1542,6 +1627,14 @@ public final class TranslationRegionEditor {
             float x = event.getX();
             float y = event.getY();
             if (action == MotionEvent.ACTION_POINTER_DOWN && event.getPointerCount() >= 2) {
+                if (pageMode) {
+                    // Full-page alignment is fixed to the visible page; no pan/zoom.
+                    drawing = false;
+                    multiTouch = false;
+                    cursorVisible = false;
+                    invalidate();
+                    return true;
+                }
                 if (drawing && !undo.isEmpty()) {
                     pageDraftMask = undo.removeLast();
                     refreshVisibleDraftFromPage();
@@ -1568,10 +1661,18 @@ public final class TranslationRegionEditor {
                 return true;
             }
 
-            float imageX = (x - state.content.getLeft() - contentTranslateX)
-                    / Math.max(0.05f, zoomScale);
-            float imageY = (y - state.content.getTop() - contentTranslateY)
-                    / Math.max(0.05f, zoomScale);
+            float imageX;
+            float imageY;
+            if (pageMode) {
+                float[] mapped = mapPageTouchToMask(x, y);
+                imageX = mapped == null ? Float.NaN : mapped[0];
+                imageY = mapped == null ? Float.NaN : mapped[1];
+            } else {
+                imageX = (x - state.content.getLeft() - contentTranslateX)
+                        / Math.max(0.05f, zoomScale);
+                imageY = (y - state.content.getTop() - contentTranslateY)
+                        / Math.max(0.05f, zoomScale);
+            }
             switch (action) {
                 case MotionEvent.ACTION_DOWN:
                     cursorX = imageX;
@@ -1587,7 +1688,8 @@ public final class TranslationRegionEditor {
                         invalidate();
                         return true;
                     }
-                    if (!maskBounds.contains(Math.round(imageX), Math.round(imageY))) return true;
+                    if (Float.isNaN(imageX) || Float.isNaN(imageY)
+                            || !maskBounds.contains(Math.round(imageX), Math.round(imageY))) return true;
                     pushUndo();
                     drawing = true;
                     strokeChanged = paintSegment(imageX, imageY, imageX, imageY);
@@ -1652,6 +1754,7 @@ public final class TranslationRegionEditor {
         }
 
         private void updatePinchTransform(MotionEvent event) {
+            if (pageMode) return;
             float x0 = event.getX(0);
             float y0 = event.getY(0);
             float x1 = event.getX(1);
@@ -1751,7 +1854,9 @@ public final class TranslationRegionEditor {
             float dx = localX1 - localX0;
             float dy = localY1 - localY0;
             float length = (float) Math.sqrt(dx * dx + dy * dy);
-            float radius = Math.max(1f, dp(getContext(), brushDp) / Math.max(0.05f, zoomScale));
+            float radius = Math.max(1f, pageMode
+                    ? pageBrushRadius()
+                    : dp(getContext(), brushDp) / Math.max(0.05f, zoomScale));
             int steps = Math.max(1, (int) Math.ceil(length / Math.max(1f, radius * 0.45f)));
             boolean changed = false;
             for (int i = 0; i <= steps; i++) {

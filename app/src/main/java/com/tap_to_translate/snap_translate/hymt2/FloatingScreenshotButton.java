@@ -202,20 +202,9 @@ public final class FloatingScreenshotButton {
                 CAPTURE_HIDDEN_VIEWS.put(view, view.getVisibility());
             }
         }
-        ButtonState camera = findButtonState(view);
-        if (camera != null) {
-            // FLAG_SECURE windows can appear as black rectangles when merely
-            // set INVISIBLE. Remove the secure window from WindowManager entirely.
-            try {
-                if (camera.button.getParent() != null) {
-                    camera.windowManager.removeView(camera.button);
-                }
-                camera.captureDetached = true;
-            } catch (Throwable error) {
-                Log.w(TAG, "Could not detach secure camera window for capture", error);
-            }
-            return;
-        }
+        // Keep the window attached, but make it transparent to MediaProjection.
+        // The window deliberately no longer uses FLAG_SECURE, so its hidden
+        // surface cannot be replaced by the black secure-window placeholder.
         if (view.getVisibility() != View.INVISIBLE) {
             view.setVisibility(View.INVISIBLE);
             view.invalidate();
@@ -228,15 +217,6 @@ public final class FloatingScreenshotButton {
         Integer previous;
         synchronized (CAPTURE_HIDDEN_VIEWS) {
             previous = CAPTURE_HIDDEN_VIEWS.remove(view);
-        }
-        ButtonState camera = findButtonState(view);
-        if (camera != null && camera.captureDetached) {
-            try {
-                camera.windowManager.addView(camera.button, camera.params);
-                camera.captureDetached = false;
-            } catch (Throwable error) {
-                Log.w(TAG, "Could not restore secure camera window after capture", error);
-            }
         }
         if (previous != null) {
             view.setVisibility(previous);
@@ -294,8 +274,7 @@ public final class FloatingScreenshotButton {
                     : WindowManager.LayoutParams.TYPE_PHONE;
             int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                     | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                    | WindowManager.LayoutParams.FLAG_SECURE;
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
             WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                     size, size, type, flags, PixelFormat.TRANSLUCENT);
             params.gravity = Gravity.TOP | Gravity.LEFT;
@@ -497,7 +476,6 @@ public final class FloatingScreenshotButton {
         int startX;
         int startY;
         boolean moved;
-        boolean captureDetached;
 
         ButtonState(Context service, WindowManager manager, ImageView button,
                     WindowManager.LayoutParams params, SharedPreferences preferences,
