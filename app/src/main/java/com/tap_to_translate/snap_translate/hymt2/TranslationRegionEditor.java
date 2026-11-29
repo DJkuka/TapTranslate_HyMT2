@@ -167,7 +167,7 @@ public final class TranslationRegionEditor {
             state.addRegionButton = addRegion;
             state.textPlacementButton = textPlacement;
             fontButton.setOnClickListener(v -> choosePanelFont(state));
-            maskButton.setOnClickListener(v -> toggleMaskEditor(state));
+            maskButton.setOnClickListener(v -> onMaskButtonPressed(state));
         state.forceFreeTextCheckBox = forceFreeText;
         forceFreeText.setVisibility(View.GONE);
         forceFreeText.setOnCheckedChangeListener((button, checked) -> {
@@ -604,9 +604,10 @@ public final class TranslationRegionEditor {
         }
         boolean maskEditing = state.maskEditor != null;
         if (state.maskButton != null) {
-            state.maskButton.setVisibility(bubbleRegion && !maskEditing ? View.VISIBLE : View.GONE);
-            state.maskButton.setEnabled(bubbleRegion && !maskEditing);
-            state.maskButton.setAlpha(bubbleRegion && !maskEditing ? 1.0f : 0.35f);
+            boolean maskAvailable = state.editing && !maskEditing;
+            state.maskButton.setVisibility(maskAvailable ? View.VISIBLE : View.GONE);
+            state.maskButton.setEnabled(maskAvailable);
+            state.maskButton.setAlpha(maskAvailable ? 1.0f : 0.35f);
             state.maskButton.setContentDescription("Ручная коррекция маски BubblePop");
         }
         if (maskEditing) {
@@ -1178,6 +1179,53 @@ public final class TranslationRegionEditor {
         }
     }
 
+    private static void onMaskButtonPressed(State state) {
+        if (!state.editing) return;
+        if (state.maskEditor != null) {
+            closeMaskEditor(state, false);
+            return;
+        }
+        // Preserve the established bubble-specific entry point when one real
+        // BubblePop speech-bubble panel is selected. Otherwise open the page mask
+        // directly, including when there are no selected panels at all.
+        if (state.selected.size() == 1
+                && hasBubbleMask(state.selected.keySet().iterator().next())) {
+            toggleMaskEditor(state);
+        } else {
+            openFullPageMaskEditor(state);
+        }
+    }
+
+    private static void openFullPageMaskEditor(State state) {
+        Rect pageBounds = RtDetrLiveBridge.getEditableCurrentPageBubbleMaskBounds();
+        byte[] pageMask = RtDetrLiveBridge.getEditableCurrentPageBubbleMaskData();
+        if (pageBounds == null || pageMask == null
+                || pageMask.length != pageBounds.width() * pageBounds.height()) {
+            toast(state.root, "Маска BubblePop текущего кадра недоступна. Сначала обновите перевод страницы");
+            updateSelectionButtons(state);
+            return;
+        }
+        MaskEditorOverlay active = new MaskEditorOverlay(state.root.getContext(), state,
+                null, pageBounds, pageMask, pageBounds, pageMask, true);
+        state.maskEditor = active;
+        state.overlay.setVisibility(View.GONE);
+        ViewParent maskHostParent = state.content.getParent();
+        if (!(maskHostParent instanceof ViewGroup)) {
+            state.maskEditor = null;
+            toast(state.root, "Не удалось открыть редактор маски поверх страницы");
+            state.overlay.setVisibility(View.VISIBLE);
+            return;
+        }
+        active.setOverlayHost((ViewGroup) maskHostParent);
+        ((ViewGroup) maskHostParent).addView(active, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        active.bringToFront();
+        active.invalidate();
+        updateSelectionButtons(state);
+        toast(state.root, "Редактор общей маски страницы открыт");
+        Log.i(TAG, "BubblePop full-page mask editor opened independently");
+    }
+
     private static void toggleMaskEditor(State state) {
         if (!state.editing || state.selected.size() != 1) return;
         if (state.maskEditor != null) {
@@ -1222,8 +1270,11 @@ public final class TranslationRegionEditor {
         MaskEditorOverlay active = state.maskEditor;
         if (active == null) return;
         if (apply) {
-            if (!RtDetrLiveBridge.updateEditablePageBubbleMask(
-                    active.target, active.getDraftPageMask())) {
+            boolean updated = active.target == null
+                    ? RtDetrLiveBridge.updateEditableCurrentPageBubbleMask(active.getDraftPageMask())
+                    : RtDetrLiveBridge.updateEditablePageBubbleMask(
+                            active.target, active.getDraftPageMask());
+            if (!updated) {
                 toast(state.root, "Не удалось применить маску страницы. Попробуйте ещё раз");
                 return;
             }
@@ -1299,6 +1350,11 @@ public final class TranslationRegionEditor {
 
         MaskEditorOverlay(Context context, State state, Object target, Rect bounds, byte[] mask,
                 Rect pageBounds, byte[] pageMask) {
+            this(context, state, target, bounds, mask, pageBounds, pageMask, false);
+        }
+
+        MaskEditorOverlay(Context context, State state, Object target, Rect bounds, byte[] mask,
+                Rect pageBounds, byte[] pageMask, boolean startInPageMode) {
             super(context);
             this.state = state;
             this.target = target;
@@ -1306,8 +1362,9 @@ public final class TranslationRegionEditor {
             this.pageBounds = new Rect(pageBounds);
             this.originalPageMask = pageMask.clone();
             this.pageDraftMask = pageMask.clone();
-            this.maskBounds = new Rect(bounds);
-            this.draftMask = mask.clone();
+            this.maskBounds = new Rect(startInPageMode ? pageBounds : bounds);
+            this.draftMask = startInPageMode ? pageMask.clone() : mask.clone();
+            this.pageMode = startInPageMode;
             this.barHeight = dp(context, 64f);
             this.topBarHeight = dp(context, 48f);
             this.savedScaleX = state.content.getScaleX();
@@ -1318,7 +1375,7 @@ public final class TranslationRegionEditor {
             this.savedPivotY = state.content.getPivotY();
 
             // Start the single-bubble editor at a useful close-up.
-            post(() -> fitToBounds(bubbleBounds));
+            post(() -> fitToBounds(pageMode ? pageBounds : bubbleBounds));
             setClickable(true);
             setFocusable(false);
             borderPaint.setStyle(Paint.Style.STROKE);

@@ -1475,6 +1475,38 @@ public final class RtDetrLiveBridge {
         if (overlay == null || editedPageMask == null) return false;
         refreshOverlayAssociation(overlay);
         List<DetectedRegion> source = OVERLAY_MASK_SOURCES.get(overlay);
+        return updatePageMaskForSource(source, editedPageMask);
+    }
+
+    /** Return the page mask for the currently active OCR frame without an overlay key. */
+    public static Rect getEditableCurrentPageBubbleMaskBounds() {
+        List<DetectedRegion> source = getCurrentPageMaskSource();
+        DetectedRegion pageMask = findPageBubbleMask(source);
+        return pageMask == null ? null : pageMask.getBounds();
+    }
+
+    public static byte[] getEditableCurrentPageBubbleMaskData() {
+        List<DetectedRegion> source = getCurrentPageMaskSource();
+        DetectedRegion pageMask = findPageBubbleMask(source);
+        return pageMask == null ? null : pageMask.getMaskData();
+    }
+
+    public static boolean updateEditableCurrentPageBubbleMask(byte[] editedPageMask) {
+        if (editedPageMask == null) return false;
+        return updatePageMaskForSource(getCurrentPageMaskSource(), editedPageMask);
+    }
+
+    private static List<DetectedRegion> getCurrentPageMaskSource() {
+        synchronized (LOCK) {
+            for (List<DetectedRegion> candidate : ACTIVE_REGIONS.values()) {
+                if (findPageBubbleMask(candidate) != null) return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static boolean updatePageMaskForSource(
+            List<DetectedRegion> source, byte[] editedPageMask) {
         DetectedRegion pageMask = findPageBubbleMask(source);
         if (source == null || pageMask == null) return false;
         Rect pageBounds = pageMask.getBounds();
