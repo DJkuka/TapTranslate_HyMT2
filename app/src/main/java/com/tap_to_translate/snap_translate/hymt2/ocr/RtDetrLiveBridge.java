@@ -54,6 +54,10 @@ public final class RtDetrLiveBridge {
             Collections.synchronizedMap(new WeakHashMap<Object, Boolean>());
     private static final Map<Object, DetectedRegion> OVERLAY_BUBBLE_MASKS =
             Collections.synchronizedMap(new WeakHashMap<Object, DetectedRegion>());
+    // Strong immutable snapshot for screenshot composition. WeakHashMap keys may
+    // disappear after a renderer pass if its temporary overlay models are released.
+    private static volatile List<DetectedRegion> SCREENSHOT_BUBBLE_MASKS =
+            Collections.emptyList();
     // Reuse one cropped mask while the overlay remains attached to the same OCR frame/bubble.
     private static final Map<Object, List<DetectedRegion>> OVERLAY_MASK_SOURCES =
             Collections.synchronizedMap(new WeakHashMap<Object, List<DetectedRegion>>());
@@ -91,6 +95,15 @@ public final class RtDetrLiveBridge {
 
     private RtDetrLiveBridge() {}
 
+    private static void publishScreenshotBubbleMasks(List<DetectedRegion> masks) {
+        if (masks == null || masks.isEmpty()) {
+            SCREENSHOT_BUBBLE_MASKS = Collections.emptyList();
+        } else {
+            SCREENSHOT_BUBBLE_MASKS = Collections.unmodifiableList(
+                    new ArrayList<>(masks));
+        }
+    }
+
     /** Invalidates in-flight OCR and translation work when the host double-tap cancel is used. */
     public static void cancelActiveRequest() {
         long generation;
@@ -101,6 +114,7 @@ public final class RtDetrLiveBridge {
             }
             PENDING.clear();
             ACTIVE_REGIONS.clear();
+            publishScreenshotBubbleMasks(Collections.emptyList());
         }
         Log.i(TAG, "Active screen translation cancelled; generation=" + generation);
     }
@@ -690,16 +704,24 @@ public final class RtDetrLiveBridge {
      * so bubble groups must be moved to the tail of the list.
      */
     public static void prioritizeBubbleOverlays(Object owner, List<?> overlayGroups) {
-        if (owner == null || overlayGroups == null || overlayGroups.isEmpty()) return;
+        if (owner == null) return;
+        if (overlayGroups == null || overlayGroups.isEmpty()) {
+            publishScreenshotBubbleMasks(Collections.emptyList());
+            return;
+        }
         final List<DetectedRegion> regions;
         synchronized (LOCK) {
             regions = ACTIVE_REGIONS.get(owner);
         }
-        if (regions == null || regions.isEmpty()) return;
+        if (regions == null || regions.isEmpty()) {
+            publishScreenshotBubbleMasks(Collections.emptyList());
+            return;
+        }
 
         try {
             ArrayList<Object> underlays = new ArrayList<>();
             ArrayList<Object> bubbleOverlays = new ArrayList<>();
+            ArrayList<DetectedRegion> screenshotMasks = new ArrayList<>();
             int unreadable = 0;
             int bubbleMasksReady = 0;
             int bubbleMaskFallbacks = 0;
@@ -765,6 +787,7 @@ public final class RtDetrLiveBridge {
                     OVERLAY_MASK_KEYS.put(group, maskKey == null ? "" : maskKey);
                     if (localMask != null) {
                         OVERLAY_BUBBLE_MASKS.put(group, localMask);
+                        screenshotMasks.add(localMask);
                         bubbleMasksReady++;
                     } else {
                         OVERLAY_BUBBLE_MASKS.remove(group);
@@ -780,6 +803,9 @@ public final class RtDetrLiveBridge {
                 }
             }
 
+            // Publish a stable strong-reference snapshot for the screenshot
+            // compositor before returning to the host renderer.
+            publishScreenshotBubbleMasks(screenshotMasks);
             if (bubbleOverlays.isEmpty()) return;
             @SuppressWarnings("unchecked")
             List<Object> mutable = (List<Object>) overlayGroups;
@@ -1494,11 +1520,14 @@ public final class RtDetrLiveBridge {
     public static int clipBubbleOverlay(Bitmap overlayBitmap, int originX, int originY) {
         if (overlayBitmap == null || overlayBitmap.isRecycled()) return 0;
 
-        final List<DetectedRegion> masks;
-        synchronized (OVERLAY_BUBBLE_MASKS) {
-            masks = new ArrayList<>(OVERLAY_BUBBLE_MASKS.values());
+        // Do not enumerate the weak-key overlay association map here: renderer
+        // models can be temporary and their weak entries may be collected between
+        // drawing and screenshot composition. Use the immutable render-pass snapshot.
+        final List<DetectedRegion> masks = SCREENSHOT_BUBBLE_MASKS;
+        if (masks == null || masks.isEmpty()) {
+            Log.i(TAG, "Screenshot BubblePop clipping skipped: no stable masks in current render snapshot");
+            return 0;
         }
-        if (masks.isEmpty()) return 0;
 
         Set<String> seen = new HashSet<>();
         int applied = 0;
