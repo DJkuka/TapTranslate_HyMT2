@@ -48,6 +48,13 @@ public final class RtDetrLiveBridge {
     // Exact most-recent accepted OCR frame; independent page editing must not pick
     // an arbitrary (possibly stale) owner from the weak ACTIVE_REGIONS map.
     private static volatile List<DetectedRegion> CURRENT_PAGE_MASK_SOURCE = Collections.emptyList();
+    // A blank editable mask is created lazily only when the user opens the page
+    // editor. It is deliberately kept out of ACTIVE_REGIONS until the user saves,
+    // so a missing detector result cannot disable normal BubblePop clipping.
+    private static volatile int CURRENT_PAGE_FRAME_WIDTH;
+    private static volatile int CURRENT_PAGE_FRAME_HEIGHT;
+    private static volatile boolean CURRENT_PAGE_MASK_EDITING_ENABLED;
+    private static volatile DetectedRegion CURRENT_EDITABLE_PAGE_MASK_PLACEHOLDER;
     private static final Map<Object, Boolean> OVERLAY_IS_BUBBLE =
             Collections.synchronizedMap(new WeakHashMap<Object, Boolean>());
     private static final Map<Object, Boolean> OVERLAY_IS_FREE_TEXT =
@@ -117,6 +124,11 @@ public final class RtDetrLiveBridge {
             }
             PENDING.clear();
             ACTIVE_REGIONS.clear();
+            CURRENT_PAGE_MASK_SOURCE = Collections.emptyList();
+            CURRENT_PAGE_FRAME_WIDTH = 0;
+            CURRENT_PAGE_FRAME_HEIGHT = 0;
+            CURRENT_PAGE_MASK_EDITING_ENABLED = false;
+            CURRENT_EDITABLE_PAGE_MASK_PLACEHOLDER = null;
             publishScreenshotBubbleMasks(Collections.emptyList());
         }
         Log.i(TAG, "Active screen translation cancelled; generation=" + generation);
@@ -169,6 +181,13 @@ public final class RtDetrLiveBridge {
             if (previous != null && previous.source == source && !previous.task.isDone()) return;
             long generation = REQUEST_GENERATION.incrementAndGet();
             FRAME_GENERATIONS.put(source, Long.valueOf(generation));
+            // A new screenshot supersedes the previously editable page mask.
+            // Never let the editor silently modify a mask from an older page.
+            CURRENT_PAGE_MASK_SOURCE = Collections.emptyList();
+            CURRENT_PAGE_FRAME_WIDTH = 0;
+            CURRENT_PAGE_FRAME_HEIGHT = 0;
+            CURRENT_PAGE_MASK_EDITING_ENABLED = false;
+            CURRENT_EDITABLE_PAGE_MASK_PLACEHOLDER = null;
         }
 
         final Context context = resolveContext(owner);
@@ -292,7 +311,18 @@ public final class RtDetrLiveBridge {
         final boolean pageMaskEnabled = isBubblePopPageMaskEnabled(context);
         final boolean pageMaskRequired = pageMaskEnabled || hasForcedFreeTextOverlays();
         if (!paddleEnabled && !freeAlphaEnabled && !pageMaskRequired) {
-            synchronized (LOCK) { ACTIVE_REGIONS.remove(owner); }
+            // Even with automatic BubblePop disabled, the editor's Маска button
+            // must have a current page-sized canvas after this OCR frame. Keep an
+            // empty source for the manual editor; no detector work is started.
+            synchronized (LOCK) {
+                if (!isFrameCurrent(source)) return;
+                ACTIVE_REGIONS.remove(owner);
+                CURRENT_PAGE_MASK_SOURCE = new ArrayList<>();
+                CURRENT_PAGE_FRAME_WIDTH = source.getWidth();
+                CURRENT_PAGE_FRAME_HEIGHT = source.getHeight();
+                CURRENT_PAGE_MASK_EDITING_ENABLED = true;
+                CURRENT_EDITABLE_PAGE_MASK_PLACEHOLDER = null;
+            }
             return;
         }
 
@@ -327,6 +357,13 @@ public final class RtDetrLiveBridge {
             List<DetectedRegion> accepted = new ArrayList<>(regions);
             ACTIVE_REGIONS.put(owner, accepted);
             CURRENT_PAGE_MASK_SOURCE = accepted;
+            CURRENT_PAGE_FRAME_WIDTH = source.getWidth();
+            CURRENT_PAGE_FRAME_HEIGHT = source.getHeight();
+            // Manual page-mask editing is available for every accepted OCR frame,
+            // even when automatic BubblePop segmentation is switched off or returns
+            // no foreground pixels. The empty draft is allocated only on demand.
+            CURRENT_PAGE_MASK_EDITING_ENABLED = true;
+            CURRENT_EDITABLE_PAGE_MASK_PLACEHOLDER = null;
         }
         Log.i(TAG, "region association ready: regions=" + regions.size()
                 + " paddle=" + paddleEnabled + " bubblepop=" + pageMaskRequired);
@@ -1485,14 +1522,12 @@ public final class RtDetrLiveBridge {
 
     /** Return the page mask for the currently active OCR frame without an overlay key. */
     public static Rect getEditableCurrentPageBubbleMaskBounds() {
-        List<DetectedRegion> source = getCurrentPageMaskSource();
-        DetectedRegion pageMask = findPageBubbleMask(source);
+        DetectedRegion pageMask = getCurrentEditablePageMaskRegion();
         return pageMask == null ? null : pageMask.getBounds();
     }
 
     public static byte[] getEditableCurrentPageBubbleMaskData() {
-        List<DetectedRegion> source = getCurrentPageMaskSource();
-        DetectedRegion pageMask = findPageBubbleMask(source);
+        DetectedRegion pageMask = getCurrentEditablePageMaskRegion();
         return pageMask == null ? null : pageMask.getMaskData();
     }
 
@@ -1503,13 +1538,81 @@ public final class RtDetrLiveBridge {
 
     private static List<DetectedRegion> getCurrentPageMaskSource() {
         List<DetectedRegion> current = CURRENT_PAGE_MASK_SOURCE;
-        return findPageBubbleMask(current) == null ? null : current;
+        return getCurrentEditablePageMaskRegion() == null ? null : current;
+    }
+
+    /**
+     * Return the detector mask when one exists. On pages with only free text the
+     * detector may correctly return no foreground mask; in that case create a
+     * transparent, page-sized draft for manual painting. This placeholder is not
+     * attached to the OCR regions until the user explicitly applies the edit.
+     */
+    private static DetectedRegion getCurrentEditablePageMaskRegion() {
+        List<DetectedRegion> source = CURRENT_PAGE_MASK_SOURCE;
+        DetectedRegion pageMask = findPageBubbleMask(source);
+        if (pageMask != null) return pageMask;
+        if (!CURRENT_PAGE_MASK_EDITING_ENABLED) return null;
+
+        int width = CURRENT_PAGE_FRAME_WIDTH;
+        int height = CURRENT_PAGE_FRAME_HEIGHT;
+        long pixelCount = (long) width * (long) height;
+        if (width <= 0 || height <= 0 || pixelCount <= 0L
+                || pixelCount > Integer.MAX_VALUE) {
+            return null;
+        }
+
+        synchronized (LOCK) {
+            source = CURRENT_PAGE_MASK_SOURCE;
+            pageMask = findPageBubbleMask(source);
+            if (pageMask != null) return pageMask;
+            if (!CURRENT_PAGE_MASK_EDITING_ENABLED
+                    || width != CURRENT_PAGE_FRAME_WIDTH
+                    || height != CURRENT_PAGE_FRAME_HEIGHT) {
+                return null;
+            }
+
+            DetectedRegion placeholder = CURRENT_EDITABLE_PAGE_MASK_PLACEHOLDER;
+            if (placeholder == null
+                    || placeholder.getMaskWidth() != width
+                    || placeholder.getMaskHeight() != height) {
+                placeholder = new DetectedRegion(
+                        "bubblepop:page-mask:manual-empty",
+                        OcrRegionKind.PAGE_BUBBLE_MASK,
+                        new Rect(0, 0, width, height),
+                        0f, null, null, new byte[(int) pixelCount], width, height);
+                CURRENT_EDITABLE_PAGE_MASK_PLACEHOLDER = placeholder;
+                Log.i(TAG, "Created empty editable BubblePop page mask: "
+                        + width + "x" + height);
+            }
+            return placeholder;
+        }
     }
 
     private static boolean updatePageMaskForSource(
             List<DetectedRegion> source, byte[] editedPageMask) {
+        if (source == null || editedPageMask == null) return false;
         DetectedRegion pageMask = findPageBubbleMask(source);
-        if (source == null || pageMask == null) return false;
+        if (pageMask == null && source == CURRENT_PAGE_MASK_SOURCE) {
+            DetectedRegion placeholder = getCurrentEditablePageMaskRegion();
+            if (placeholder == null
+                    || editedPageMask.length != placeholder.getMaskWidth() * placeholder.getMaskHeight()) {
+                return false;
+            }
+            synchronized (LOCK) {
+                if (source != CURRENT_PAGE_MASK_SOURCE) return false;
+                pageMask = findPageBubbleMask(source);
+                if (pageMask == null) {
+                    if (placeholder != CURRENT_EDITABLE_PAGE_MASK_PLACEHOLDER) return false;
+                    // Attach only after the explicit user save, not while the
+                    // editor is merely previewing a blank page-sized draft.
+                    source.add(placeholder);
+                    pageMask = placeholder;
+                    CURRENT_EDITABLE_PAGE_MASK_PLACEHOLDER = null;
+                    Log.i(TAG, "Attached manually edited page mask to the active OCR frame");
+                }
+            }
+        }
+        if (pageMask == null) return false;
         Rect pageBounds = pageMask.getBounds();
         if (editedPageMask.length != pageMask.getMaskWidth() * pageMask.getMaskHeight()
                 || pageMask.getMaskWidth() != pageBounds.width()
