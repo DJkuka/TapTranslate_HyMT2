@@ -2,6 +2,7 @@ package com.tap_to_translate.snap_translate.hymt2;
 
 import android.app.AlertDialog;
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
