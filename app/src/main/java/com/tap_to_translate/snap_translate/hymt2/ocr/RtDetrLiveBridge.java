@@ -1422,6 +1422,69 @@ public final class RtDetrLiveBridge {
         return true;
     }
 
+    /** Full-page mask geometry for the selected BubblePop text panel. */
+    public static Rect getEditablePageBubbleMaskBounds(Object overlay) {
+        if (overlay == null) return null;
+        refreshOverlayAssociation(overlay);
+        List<DetectedRegion> source = OVERLAY_MASK_SOURCES.get(overlay);
+        DetectedRegion pageMask = findPageBubbleMask(source);
+        return pageMask == null ? null : pageMask.getBounds();
+    }
+
+    /** Defensive copy of the full-page BubblePop mask for transient editing. */
+    public static byte[] getEditablePageBubbleMaskData(Object overlay) {
+        if (overlay == null) return null;
+        refreshOverlayAssociation(overlay);
+        List<DetectedRegion> source = OVERLAY_MASK_SOURCES.get(overlay);
+        DetectedRegion pageMask = findPageBubbleMask(source);
+        return pageMask == null ? null : pageMask.getMaskData();
+    }
+
+    /**
+     * Replace the complete current-frame page mask and regenerate all local
+     * crops associated with that same OCR frame. This is memory-only; the next
+     * OCR frame naturally supplies a fresh detector mask.
+     */
+    public static boolean updateEditablePageBubbleMask(Object overlay, byte[] editedPageMask) {
+        if (overlay == null || editedPageMask == null) return false;
+        refreshOverlayAssociation(overlay);
+        List<DetectedRegion> source = OVERLAY_MASK_SOURCES.get(overlay);
+        DetectedRegion pageMask = findPageBubbleMask(source);
+        if (source == null || pageMask == null) return false;
+        Rect pageBounds = pageMask.getBounds();
+        if (editedPageMask.length != pageMask.getMaskWidth() * pageMask.getMaskHeight()
+                || pageMask.getMaskWidth() != pageBounds.width()
+                || pageMask.getMaskHeight() != pageBounds.height()) {
+            Log.w(TAG, "Full-page BubblePop edit rejected: mask geometry mismatch");
+            return false;
+        }
+        if (!pageMask.replaceMaskData(editedPageMask)) return false;
+        BubbleTextLayout.invalidateMaskCaches(pageMask);
+
+        ArrayList<Map.Entry<Object, List<DetectedRegion>>> affected = new ArrayList<>();
+        synchronized (OVERLAY_MASK_SOURCES) {
+            for (Map.Entry<Object, List<DetectedRegion>> entry : OVERLAY_MASK_SOURCES.entrySet()) {
+                if (entry.getValue() == source) affected.add(entry);
+            }
+        }
+        int rebuilt = 0;
+        for (Map.Entry<Object, List<DetectedRegion>> entry : affected) {
+            Rect bounds = readOverlayBounds(entry.getKey());
+            if (bounds == null) continue;
+            DetectedRegion replacement = createOverlayBubbleMask(bounds, source);
+            if (replacement != null) {
+                DetectedRegion previous = OVERLAY_BUBBLE_MASKS.put(entry.getKey(), replacement);
+                BubbleTextLayout.invalidateMaskCaches(previous);
+                rebuilt++;
+            } else {
+                DetectedRegion previous = OVERLAY_BUBBLE_MASKS.remove(entry.getKey());
+                BubbleTextLayout.invalidateMaskCaches(previous);
+            }
+        }
+        Log.i(TAG, "Full-page BubblePop mask applied; associated local masks rebuilt=" + rebuilt);
+        return true;
+    }
+
     /**
      * Clips the independently rendered transparent translation layer to the
      * same BubblePop masks used by the live renderer. originX/originY describe

@@ -1186,13 +1186,17 @@ public final class TranslationRegionEditor {
         Object target = state.selected.keySet().iterator().next();
         Rect bounds = RtDetrLiveBridge.getEditableBubbleMaskBounds(target);
         byte[] mask = RtDetrLiveBridge.getEditableBubbleMaskData(target);
-        if (bounds == null || mask == null || mask.length != bounds.width() * bounds.height()) {
-            toast(state.root, "Для этой области маска BubblePop недоступна");
+        Rect pageBounds = RtDetrLiveBridge.getEditablePageBubbleMaskBounds(target);
+        byte[] pageMask = RtDetrLiveBridge.getEditablePageBubbleMaskData(target);
+        if (bounds == null || mask == null || mask.length != bounds.width() * bounds.height()
+                || pageBounds == null || pageMask == null
+                || pageMask.length != pageBounds.width() * pageBounds.height()) {
+            toast(state.root, "Маска BubblePop для текущей страницы недоступна");
             updateSelectionButtons(state);
             return;
         }
         MaskEditorOverlay active = new MaskEditorOverlay(state.root.getContext(), state,
-                target, bounds, mask);
+                target, bounds, mask, pageBounds, pageMask);
         state.maskEditor = active;
         state.overlay.setVisibility(View.GONE);
         state.content.addView(active, new ViewGroup.LayoutParams(
@@ -1200,7 +1204,7 @@ public final class TranslationRegionEditor {
         active.bringToFront();
         active.invalidate();
         updateSelectionButtons(state);
-        toast(state.root, "Зелёная область — маска. Рисуйте внутри рамки бабла");
+        toast(state.root, "Пузырь увеличен. Вверху можно переключиться на всю страницу");
         Log.i(TAG, "BubblePop manual mask editor opened; size="
                 + bounds.width() + "x" + bounds.height());
     }
@@ -1209,14 +1213,15 @@ public final class TranslationRegionEditor {
         MaskEditorOverlay active = state.maskEditor;
         if (active == null) return;
         if (apply) {
-            if (!RtDetrLiveBridge.updateEditableBubbleMask(
-                    active.target, active.maskBounds, active.getDraftMask())) {
-                toast(state.root, "Не удалось применить маску. Попробуйте ещё раз");
+            if (!RtDetrLiveBridge.updateEditablePageBubbleMask(
+                    active.target, active.getDraftPageMask())) {
+                toast(state.root, "Не удалось применить маску страницы. Попробуйте ещё раз");
                 return;
             }
             refreshRenderers(state);
             toast(state.root, "Коррекция маски применена к текущей странице");
         }
+        active.restoreContentTransform();
         state.maskEditor = null;
         state.content.removeView(active);
         state.overlay.setVisibility(state.editing ? View.VISIBLE : View.GONE);
@@ -1224,13 +1229,19 @@ public final class TranslationRegionEditor {
         updateSelectionButtons(state);
     }
 
-    /** Finger-paint editor for the selected bubble's current-frame mask. */
+    /**
+     * Mask editor with two scopes over one transient page-sized draft:
+     * bubble scope is a zoomed crop; page scope exposes the complete mask.
+     */
     private static final class MaskEditorOverlay extends View {
         private static final int MAX_UNDO = 5;
         private final State state;
         final Object target;
-        final Rect maskBounds;
-        private final byte[] originalMask;
+        private final Rect bubbleBounds;
+        private final Rect pageBounds;
+        private final byte[] originalPageMask;
+        private byte[] pageDraftMask;
+        private Rect maskBounds;
         private byte[] draftMask;
         private final ArrayDeque<byte[]> undo = new ArrayDeque<>();
         private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -1240,30 +1251,64 @@ public final class TranslationRegionEditor {
         private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint cursorPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private Bitmap preview;
+        private boolean pageMode;
         private boolean eraseMode;
         private boolean drawing;
         private boolean strokeChanged;
+        private boolean multiTouch;
         private float previousX;
         private float previousY;
         private float cursorX;
         private float cursorY;
         private boolean cursorVisible;
         private int brushDp = 12;
-        private int brushRadiusPx;
         private int pressedControl = -1;
+        private int pressedTopControl = -1;
         private final float barHeight;
+        private final float topBarHeight;
         private final float[] weights = {1.2f, 1.05f, 0.52f, 0.88f, 0.52f, 0.82f, 0.82f, 0.92f, 0.82f};
         private final String[] labels = {"Добавить", "Стереть", "−", "Кисть 12", "+", "Назад", "Сброс", "Готово", "Отмена"};
 
-        MaskEditorOverlay(Context context, State state, Object target, Rect bounds, byte[] mask) {
+        // The content View is zoomed as a whole, so the comic art and translated
+        // overlay stay aligned. Toolbar drawing is counter-transformed to remain
+        // fixed on screen, and touch points arrive in image-local coordinates.
+        private final float savedScaleX;
+        private final float savedScaleY;
+        private final float savedTranslationX;
+        private final float savedTranslationY;
+        private final float savedPivotX;
+        private final float savedPivotY;
+        private float zoomScale = 1f;
+        private float minZoom = 1f;
+        private float maxZoom = 8f;
+        private float contentTranslateX;
+        private float contentTranslateY;
+        private float previousMidScreenX;
+        private float previousMidScreenY;
+        private float previousPinchDistance;
+
+        MaskEditorOverlay(Context context, State state, Object target, Rect bounds, byte[] mask,
+                Rect pageBounds, byte[] pageMask) {
             super(context);
             this.state = state;
             this.target = target;
+            this.bubbleBounds = new Rect(bounds);
+            this.pageBounds = new Rect(pageBounds);
+            this.originalPageMask = pageMask.clone();
+            this.pageDraftMask = pageMask.clone();
             this.maskBounds = new Rect(bounds);
-            this.originalMask = mask.clone();
             this.draftMask = mask.clone();
             this.barHeight = dp(context, 64f);
-            this.brushRadiusPx = Math.max(2, Math.round(dp(context, brushDp)));
+            this.topBarHeight = dp(context, 48f);
+            this.savedScaleX = state.content.getScaleX();
+            this.savedScaleY = state.content.getScaleY();
+            this.savedTranslationX = state.content.getTranslationX();
+            this.savedTranslationY = state.content.getTranslationY();
+            this.savedPivotX = state.content.getPivotX();
+            this.savedPivotY = state.content.getPivotY();
+
+            // Start the single-bubble editor at a useful close-up.
+            post(() -> fitToBounds(bubbleBounds));
             setClickable(true);
             setFocusable(false);
             borderPaint.setStyle(Paint.Style.STROKE);
@@ -1280,12 +1325,117 @@ public final class TranslationRegionEditor {
             rebuildPreview();
         }
 
-        byte[] getDraftMask() { return draftMask.clone(); }
+        byte[] getDraftPageMask() { return pageDraftMask.clone(); }
 
         private int undoLimit() {
-            if (draftMask.length >= 4_000_000) return 1;
-            if (draftMask.length >= 1_500_000) return 2;
+            int length = pageDraftMask.length;
+            if (length >= 4_000_000) return 1;
+            if (length >= 1_500_000) return 2;
             return MAX_UNDO;
+        }
+
+        private void refreshVisibleDraftFromPage() {
+            if (pageMode) {
+                maskBounds = new Rect(pageBounds);
+                draftMask = pageDraftMask.clone();
+                return;
+            }
+            Rect crop = new Rect(bubbleBounds);
+            if (!crop.intersect(pageBounds)) {
+                maskBounds = new Rect(pageBounds);
+                draftMask = pageDraftMask.clone();
+                pageMode = true;
+                return;
+            }
+            maskBounds = crop;
+            int width = crop.width();
+            int height = crop.height();
+            int[] pageOffset = {
+                    crop.left - pageBounds.left,
+                    crop.top - pageBounds.top
+            };
+            draftMask = new byte[width * height];
+            int pageWidth = pageBounds.width();
+            for (int y = 0; y < height; y++) {
+                System.arraycopy(pageDraftMask,
+                        (pageOffset[1] + y) * pageWidth + pageOffset[0],
+                        draftMask, y * width, width);
+            }
+        }
+
+        private void mergeVisibleDraftIntoPage() {
+            if (pageMode || draftMask == null || maskBounds == null) return;
+            Rect intersection = new Rect(maskBounds);
+            if (!intersection.intersect(pageBounds)) return;
+            int localX = intersection.left - maskBounds.left;
+            int localY = intersection.top - maskBounds.top;
+            int pageX = intersection.left - pageBounds.left;
+            int pageY = intersection.top - pageBounds.top;
+            int localWidth = maskBounds.width();
+            int pageWidth = pageBounds.width();
+            int copyWidth = intersection.width();
+            for (int y = 0; y < intersection.height(); y++) {
+                System.arraycopy(draftMask, (localY + y) * localWidth + localX,
+                        pageDraftMask, (pageY + y) * pageWidth + pageX, copyWidth);
+            }
+        }
+
+        private void switchScope(boolean toPage) {
+            if (pageMode == toPage) return;
+            if (!pageMode) mergeVisibleDraftIntoPage();
+            pageMode = toPage;
+            refreshVisibleDraftFromPage();
+            undo.clear();
+            resetPreviewAndFit();
+            Toast.makeText(getContext(), pageMode
+                    ? "Общая маска страницы: можно рисовать в любом месте"
+                    : "Маска выбранного пузыря: увеличенный фрагмент",
+                    Toast.LENGTH_SHORT).show();
+        }
+
+        private void resetPreviewAndFit() {
+            rebuildPreview();
+            Rect fitBounds = pageMode ? pageBounds : bubbleBounds;
+            post(() -> fitToBounds(fitBounds));
+            invalidate();
+        }
+
+        private void fitToBounds(Rect bounds) {
+            if (bounds == null || getWidth() <= 0 || getHeight() <= 0) return;
+            float margin = dp(getContext(), 24f);
+            float viewportWidth = Math.max(1f, getWidth() - margin * 2f);
+            float viewportHeight = Math.max(1f,
+                    getHeight() - topBarHeight - barHeight - margin * 2f);
+            float scale = Math.min(viewportWidth / Math.max(1, bounds.width()),
+                    viewportHeight / Math.max(1, bounds.height()));
+            scale = Math.max(0.05f, Math.min(8.0f, scale));
+            float centerX = getWidth() * 0.5f;
+            float centerY = topBarHeight + (getHeight() - topBarHeight - barHeight) * 0.5f;
+            zoomScale = scale;
+            minZoom = scale * 0.72f;
+            maxZoom = Math.max(scale * 12f, scale + 1f);
+            contentTranslateX = centerX - bounds.exactCenterX() * scale;
+            contentTranslateY = centerY - bounds.exactCenterY() * scale;
+            applyContentTransform();
+            invalidate();
+        }
+
+        private void applyContentTransform() {
+            state.content.setPivotX(0f);
+            state.content.setPivotY(0f);
+            state.content.setScaleX(zoomScale);
+            state.content.setScaleY(zoomScale);
+            state.content.setTranslationX(contentTranslateX);
+            state.content.setTranslationY(contentTranslateY);
+        }
+
+        private void restoreContentTransform() {
+            state.content.setScaleX(savedScaleX);
+            state.content.setScaleY(savedScaleY);
+            state.content.setTranslationX(savedTranslationX);
+            state.content.setTranslationY(savedTranslationY);
+            state.content.setPivotX(savedPivotX);
+            state.content.setPivotY(savedPivotY);
         }
 
         private void rebuildPreview() {
@@ -1303,11 +1453,50 @@ public final class TranslationRegionEditor {
                 canvas.drawBitmap(preview, maskBounds.left, maskBounds.top, bitmapPaint);
             }
             canvas.drawRect(maskBounds, borderPaint);
-            if (cursorVisible) canvas.drawCircle(cursorX, cursorY, brushRadiusPx, cursorPaint);
-            drawControls(canvas);
+            if (cursorVisible) {
+                float radius = dp(getContext(), brushDp) / Math.max(0.05f, zoomScale);
+                canvas.drawCircle(cursorX, cursorY, radius, cursorPaint);
+            }
+            drawScreenControls(canvas);
         }
 
-        private void drawControls(Canvas canvas) {
+        /** Draw fixed-screen controls despite the transformed content parent. */
+        private void drawScreenControls(Canvas canvas) {
+            int save = canvas.save();
+            float inverse = 1f / Math.max(0.05f, zoomScale);
+            canvas.translate(-contentTranslateX * inverse, -contentTranslateY * inverse);
+            canvas.scale(inverse, inverse);
+            drawScopeControls(canvas);
+            drawBrushControls(canvas);
+            canvas.restoreToCount(save);
+        }
+
+        private void drawScopeControls(Canvas canvas) {
+            float buttonWidth = dp(getContext(), 108f);
+            float buttonHeight = dp(getContext(), 32f);
+            float gap = dp(getContext(), 6f);
+            float totalWidth = buttonWidth * 2f + gap;
+            float left = (getWidth() - totalWidth) * 0.5f;
+            float top = dp(getContext(), 7f);
+            RectF bubble = new RectF(left, top, left + buttonWidth, top + buttonHeight);
+            RectF page = new RectF(left + buttonWidth + gap, top,
+                    left + totalWidth, top + buttonHeight);
+            canvas.drawRoundRect(bubble, dp(getContext(), 7f), dp(getContext(), 7f), barPaint);
+            canvas.drawRoundRect(page, dp(getContext(), 7f), dp(getContext(), 7f), barPaint);
+            buttonPaint.setColor(pageMode ? 0xFF167A55 : 0xFF444444);
+            canvas.drawRoundRect(page, dp(getContext(), 7f), dp(getContext(), 7f), buttonPaint);
+            buttonPaint.setColor(pageMode ? 0xFF444444 : 0xFF167A55);
+            canvas.drawRoundRect(bubble, dp(getContext(), 7f), dp(getContext(), 7f), buttonPaint);
+            drawButtonText(canvas, bubble, "Пузырь");
+            drawButtonText(canvas, page, "Вся страница");
+            RectF fit = new RectF(getWidth() - dp(getContext(), 106f), top,
+                    getWidth() - dp(getContext(), 8f), top + buttonHeight);
+            buttonPaint.setColor(0xFF444444);
+            canvas.drawRoundRect(fit, dp(getContext(), 7f), dp(getContext(), 7f), buttonPaint);
+            drawButtonText(canvas, fit, "По размеру");
+        }
+
+        private void drawBrushControls(Canvas canvas) {
             float top = Math.max(0f, getHeight() - barHeight);
             canvas.drawRect(0f, top, getWidth(), getHeight(), barPaint);
             float total = 0f;
@@ -1324,23 +1513,65 @@ public final class TranslationRegionEditor {
                 buttonPaint.setColor(color);
                 canvas.drawRoundRect(button, dp(getContext(), 5f), dp(getContext(), 5f), buttonPaint);
                 String label = i == 3 ? "Кисть " + brushDp : labels[i];
-                canvas.drawText(label, button.centerX(),
-                        button.centerY() - (textPaint.ascent() + textPaint.descent()) / 2f,
-                        textPaint);
+                drawButtonText(canvas, button, label);
                 x += width;
             }
         }
 
+        private void drawButtonText(Canvas canvas, RectF button, String label) {
+            canvas.drawText(label, button.centerX(),
+                    button.centerY() - (textPaint.ascent() + textPaint.descent()) / 2f,
+                    textPaint);
+        }
+
+        private float screenX(float localX) { return localX * zoomScale + contentTranslateX; }
+        private float screenY(float localY) { return localY * zoomScale + contentTranslateY; }
+
         @Override public boolean onTouchEvent(MotionEvent event) {
+            int action = event.getActionMasked();
             float x = event.getX();
             float y = event.getY();
-            switch (event.getActionMasked()) {
+            if (action == MotionEvent.ACTION_POINTER_DOWN && event.getPointerCount() >= 2) {
+                if (drawing && !undo.isEmpty()) {
+                    pageDraftMask = undo.removeLast();
+                    refreshVisibleDraftFromPage();
+                    rebuildPreview();
+                }
+                drawing = false;
+                multiTouch = true;
+                pressedControl = -1;
+                pressedTopControl = -1;
+                updatePinchAnchor(event);
+                cursorVisible = false;
+                invalidate();
+                return true;
+            }
+            if (action == MotionEvent.ACTION_MOVE && multiTouch && event.getPointerCount() >= 2) {
+                updatePinchTransform(event);
+                return true;
+            }
+            if (action == MotionEvent.ACTION_POINTER_UP) {
+                multiTouch = false;
+                drawing = false;
+                cursorVisible = false;
+                invalidate();
+                return true;
+            }
+
+            float sx = screenX(x);
+            float sy = screenY(y);
+            switch (action) {
                 case MotionEvent.ACTION_DOWN:
                     cursorX = x;
                     cursorY = y;
                     cursorVisible = true;
-                    if (y >= getHeight() - barHeight) {
-                        pressedControl = controlAt(x);
+                    if (sy >= getHeight() - barHeight) {
+                        pressedControl = controlAt(sx);
+                        invalidate();
+                        return true;
+                    }
+                    if (sy <= topBarHeight) {
+                        pressedTopControl = topControlAt(sx);
                         invalidate();
                         return true;
                     }
@@ -1353,6 +1584,7 @@ public final class TranslationRegionEditor {
                     rebuildPreview();
                     invalidate();
                     return true;
+
                 case MotionEvent.ACTION_MOVE:
                     cursorX = x;
                     cursorY = y;
@@ -1364,11 +1596,16 @@ public final class TranslationRegionEditor {
                     }
                     invalidate();
                     return true;
+
                 case MotionEvent.ACTION_UP:
-                    if (pressedControl >= 0) {
+                    if (pressedTopControl >= 0) {
+                        int control = pressedTopControl;
+                        pressedTopControl = -1;
+                        handleTopControl(control);
+                    } else if (pressedControl >= 0) {
                         int control = pressedControl;
                         pressedControl = -1;
-                        handleControl(control);
+                        handleBrushControl(control);
                     } else if (drawing) {
                         drawing = false;
                         if (!strokeChanged && !undo.isEmpty()) undo.removeLast();
@@ -1377,15 +1614,71 @@ public final class TranslationRegionEditor {
                     cursorVisible = false;
                     performClick();
                     return true;
+
                 case MotionEvent.ACTION_CANCEL:
                     drawing = false;
+                    multiTouch = false;
                     pressedControl = -1;
+                    pressedTopControl = -1;
                     cursorVisible = false;
                     invalidate();
                     return true;
+
                 default:
                     return true;
             }
+        }
+
+        private void updatePinchAnchor(MotionEvent event) {
+            float x0 = screenX(event.getX(0));
+            float y0 = screenY(event.getY(0));
+            float x1 = screenX(event.getX(1));
+            float y1 = screenY(event.getY(1));
+            previousMidScreenX = (x0 + x1) * 0.5f;
+            previousMidScreenY = (y0 + y1) * 0.5f;
+            previousPinchDistance = (float) Math.hypot(x1 - x0, y1 - y0);
+        }
+
+        private void updatePinchTransform(MotionEvent event) {
+            float x0 = screenX(event.getX(0));
+            float y0 = screenY(event.getY(0));
+            float x1 = screenX(event.getX(1));
+            float y1 = screenY(event.getY(1));
+            float midX = (x0 + x1) * 0.5f;
+            float midY = (y0 + y1) * 0.5f;
+            float distance = (float) Math.hypot(x1 - x0, y1 - y0);
+            if (previousPinchDistance > 1f && distance > 1f) {
+                float nextScale = Math.max(minZoom, Math.min(maxZoom,
+                        zoomScale * distance / previousPinchDistance));
+                float anchorX = (previousMidScreenX - contentTranslateX) / zoomScale;
+                float anchorY = (previousMidScreenY - contentTranslateY) / zoomScale;
+                zoomScale = nextScale;
+                contentTranslateX = midX - anchorX * zoomScale;
+                contentTranslateY = midY - anchorY * zoomScale;
+                applyContentTransform();
+            }
+            previousMidScreenX = midX;
+            previousMidScreenY = midY;
+            previousPinchDistance = distance;
+            invalidate();
+        }
+
+        private int topControlAt(float x) {
+            float buttonWidth = dp(getContext(), 108f);
+            float gap = dp(getContext(), 6f);
+            float totalWidth = buttonWidth * 2f + gap;
+            float left = (getWidth() - totalWidth) * 0.5f;
+            float topButtonsRight = left + totalWidth;
+            if (x >= left && x <= left + buttonWidth) return 0;
+            if (x >= left + buttonWidth + gap && x <= topButtonsRight) return 1;
+            if (x >= getWidth() - dp(getContext(), 106f)) return 2;
+            return -1;
+        }
+
+        private void handleTopControl(int control) {
+            if (control == 0) switchScope(false);
+            else if (control == 1) switchScope(true);
+            else if (control == 2) fitToBounds(pageMode ? pageBounds : bubbleBounds);
         }
 
         private int controlAt(float x) {
@@ -1399,21 +1692,16 @@ public final class TranslationRegionEditor {
             return weights.length - 1;
         }
 
-        private void handleControl(int control) {
+        private void handleBrushControl(int control) {
             switch (control) {
                 case 0: eraseMode = false; break;
                 case 1: eraseMode = true; break;
-                case 2:
-                    brushDp = Math.max(3, brushDp - 2);
-                    brushRadiusPx = Math.max(2, Math.round(dp(getContext(), brushDp)));
-                    break;
-                case 4:
-                    brushDp = Math.min(48, brushDp + 2);
-                    brushRadiusPx = Math.max(2, Math.round(dp(getContext(), brushDp)));
-                    break;
+                case 2: brushDp = Math.max(3, brushDp - 2); break;
+                case 4: brushDp = Math.min(48, brushDp + 2); break;
                 case 5:
                     if (!undo.isEmpty()) {
-                        draftMask = undo.removeLast();
+                        pageDraftMask = undo.removeLast();
+                        refreshVisibleDraftFromPage();
                         rebuildPreview();
                     } else {
                         Toast.makeText(getContext(), "Отменять больше нечего", Toast.LENGTH_SHORT).show();
@@ -1421,8 +1709,8 @@ public final class TranslationRegionEditor {
                     break;
                 case 6:
                     pushUndo();
-                    draftMask = originalMask.clone();
-                    undo.clear();
+                    pageDraftMask = originalPageMask.clone();
+                    refreshVisibleDraftFromPage();
                     rebuildPreview();
                     break;
                 case 7:
@@ -1437,29 +1725,31 @@ public final class TranslationRegionEditor {
         }
 
         private void pushUndo() {
-            undo.addLast(draftMask.clone());
+            undo.addLast(pageDraftMask.clone());
             while (undo.size() > undoLimit()) undo.removeFirst();
         }
 
         private boolean paintSegment(float x0, float y0, float x1, float y1) {
-            float lx0 = x0 - maskBounds.left;
-            float ly0 = y0 - maskBounds.top;
-            float lx1 = x1 - maskBounds.left;
-            float ly1 = y1 - maskBounds.top;
-            float dx = lx1 - lx0;
-            float dy = ly1 - ly0;
+            float localX0 = x0 - maskBounds.left;
+            float localY0 = y0 - maskBounds.top;
+            float localX1 = x1 - maskBounds.left;
+            float localY1 = y1 - maskBounds.top;
+            float dx = localX1 - localX0;
+            float dy = localY1 - localY0;
             float length = (float) Math.sqrt(dx * dx + dy * dy);
-            int steps = Math.max(1, (int) Math.ceil(length / Math.max(1f, brushRadiusPx * 0.45f)));
+            float radius = Math.max(1f, dp(getContext(), brushDp) / Math.max(0.05f, zoomScale));
+            int steps = Math.max(1, (int) Math.ceil(length / Math.max(1f, radius * 0.45f)));
             boolean changed = false;
             for (int i = 0; i <= steps; i++) {
                 float t = i / (float) steps;
-                changed |= paintDisk(Math.round(lx0 + dx * t), Math.round(ly0 + dy * t));
+                changed |= paintDisk(Math.round(localX0 + dx * t),
+                        Math.round(localY0 + dy * t), radius);
             }
             return changed;
         }
 
-        private boolean paintDisk(int centerX, int centerY) {
-            int radius = Math.max(1, brushRadiusPx);
+        private boolean paintDisk(int centerX, int centerY, float brushRadius) {
+            int radius = Math.max(1, Math.round(brushRadius));
             int radiusSquared = radius * radius;
             int left = Math.max(0, centerX - radius);
             int right = Math.min(maskBounds.width() - 1, centerX + radius);
@@ -1475,6 +1765,12 @@ public final class TranslationRegionEditor {
                     int index = y * maskBounds.width() + x;
                     if (draftMask[index] != value) {
                         draftMask[index] = value;
+                        int pageX = maskBounds.left + x - pageBounds.left;
+                        int pageY = maskBounds.top + y - pageBounds.top;
+                        if (pageX >= 0 && pageY >= 0
+                                && pageX < pageBounds.width() && pageY < pageBounds.height()) {
+                            pageDraftMask[pageY * pageBounds.width() + pageX] = value;
+                        }
                         changed = true;
                     }
                 }
@@ -1489,6 +1785,7 @@ public final class TranslationRegionEditor {
 
         @Override protected void onDetachedFromWindow() {
             super.onDetachedFromWindow();
+            restoreContentTransform();
             if (preview != null && !preview.isRecycled()) {
                 preview.recycle();
                 preview = null;
