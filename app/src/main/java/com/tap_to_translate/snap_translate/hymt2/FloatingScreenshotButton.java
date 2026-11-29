@@ -6,9 +6,12 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.Choreographer;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -42,6 +45,7 @@ public final class FloatingScreenshotButton {
             "com.tap_to_translate.snap_translate.domain.main.service.ScreenTranslateService";
     private static final int BUTTON_SIZE_DP = 46;
     private static final int EDGE_MARGIN_DP = 14;
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
     private static final Map<View, Boolean> WIDGETS =
             Collections.synchronizedMap(new WeakHashMap<View, Boolean>());
@@ -49,16 +53,25 @@ public final class FloatingScreenshotButton {
             Collections.synchronizedMap(new WeakHashMap<View, ButtonState>());
     private static final Map<View, Integer> CAPTURE_HIDDEN_VIEWS =
             Collections.synchronizedMap(new WeakHashMap<View, Integer>());
+    // Keyed by application context so suppression survives the host icon's
+    // remove/add cycle used by FloatingIconZOrderFix.
+    private static final Map<Context, Boolean> CAPTURE_SUPPRESSED =
+            Collections.synchronizedMap(new WeakHashMap<Context, Boolean>());
 
     private FloatingScreenshotButton() { }
 
-    /** Called when the host floating icon is attached to its WindowManager. */
+    /** Called from FloatingIconWidget.onAttachedToWindow, before its first draw. */
     public static void attach(View widget) {
         if (widget == null) return;
         WIDGETS.put(widget, Boolean.TRUE);
-        if (isEnabled(widget.getContext())) {
-            widget.post(() -> show(widget));
-        }
+        runOnMain(() -> {
+            if (isCaptureSuppressed(widget.getContext())) {
+                hideForCapture(widget);
+                return;
+            }
+            restoreCaptureVisibility(widget);
+            if (isEnabled(widget.getContext())) show(widget);
+        });
     }
 
     /** Called when the host floating icon is detached or re-stacked. */
@@ -66,6 +79,8 @@ public final class FloatingScreenshotButton {
         if (widget == null) return;
         WIDGETS.remove(widget);
         hide(widget);
+        // Keep its saved visibility in CAPTURE_HIDDEN_VIEWS. If the host
+        // reattaches during capture, attach() will suppress it again.
     }
 
     /** Persist the OCR-settings checkbox and update any currently running service. */
@@ -80,57 +95,120 @@ public final class FloatingScreenshotButton {
         }
         for (View widget : snapshot) {
             if (widget == null) continue;
-            widget.post(() -> {
-                if (enabled) show(widget);
-                else hide(widget);
+            runOnMain(() -> {
+                if (isCaptureSuppressed(widget.getContext())) {
+                    hideForCapture(widget);
+                } else if (enabled) {
+                    restoreCaptureVisibility(widget);
+                    show(widget);
+                } else {
+                    hide(widget);
+                }
             });
         }
     }
 
-    /** Hide the secure overlay before asking MediaProjection for a frame. */
+    /**
+     * Suppress both the host translation icon and our separate camera overlay.
+     * The callback is invoked only after two display frames have passed with
+     * suppression active, so MediaProjection cannot race a queued View.post().
+     */
+    public static void onCaptureStarted(Context context, Runnable afterHidden) {
+        if (context == null) {
+            if (afterHidden != null) MAIN_HANDLER.post(afterHidden);
+            return;
+        }
+        Context appContext = context.getApplicationContext();
+        CAPTURE_SUPPRESSED.put(appContext, Boolean.TRUE);
+        runOnMain(() -> {
+            for (View view : captureViewsFor(appContext)) hideForCapture(view);
+            Choreographer.FrameCallback firstFrame = frameTimeNanos ->
+                    Choreographer.getInstance().postFrameCallback(secondFrameTimeNanos -> {
+                        if (isCaptureSuppressed(appContext) && afterHidden != null) {
+                            afterHidden.run();
+                        }
+                    });
+            Choreographer.getInstance().postFrameCallback(firstFrame);
+        });
+    }
+
+    /** Compatibility entry point for callers that do not need a frame callback. */
     public static void onCaptureStarted(Context context) {
-        setCaptureVisibility(context, false);
+        onCaptureStarted(context, null);
     }
 
-    /** Restore the button as soon as the requested frame has been copied. */
+    /** Restore all saved views, including a host icon temporarily detached during capture. */
     public static void onCaptureFinished(Context context) {
-        setCaptureVisibility(context, true);
+        if (context == null) return;
+        Context appContext = context.getApplicationContext();
+        CAPTURE_SUPPRESSED.remove(appContext);
+        runOnMain(() -> {
+            for (View view : captureViewsFor(appContext)) restoreCaptureVisibility(view);
+        });
     }
 
-    private static void setCaptureVisibility(Context context, boolean visible) {
-        if (context == null) return;
-        ArrayList<View> snapshot = new ArrayList<>();
-        synchronized (BUTTONS) {
-            for (ButtonState state : BUTTONS.values()) {
-                if (state != null && state.service.getApplicationContext() == context.getApplicationContext()) {
-                    snapshot.add(state.button);
-                }
+    private static void runOnMain(Runnable action) {
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run();
+        else MAIN_HANDLER.post(action);
+    }
+
+    private static boolean isCaptureSuppressed(Context context) {
+        if (context == null) return false;
+        Context appContext = context.getApplicationContext();
+        synchronized (CAPTURE_SUPPRESSED) {
+            return Boolean.TRUE.equals(CAPTURE_SUPPRESSED.get(appContext));
+        }
+    }
+
+    private static ArrayList<View> captureViewsFor(Context appContext) {
+        Set<View> unique = Collections.newSetFromMap(new IdentityHashMap<View, Boolean>());
+        synchronized (CAPTURE_HIDDEN_VIEWS) {
+            for (View view : CAPTURE_HIDDEN_VIEWS.keySet()) {
+                if (belongsTo(view, appContext)) unique.add(view);
             }
         }
         synchronized (WIDGETS) {
-            for (View widget : WIDGETS.keySet()) {
-                if (widget != null && widget.getContext().getApplicationContext() == context.getApplicationContext()) {
-                    snapshot.add(widget);
+            for (View view : WIDGETS.keySet()) {
+                if (belongsTo(view, appContext)) unique.add(view);
+            }
+        }
+        synchronized (BUTTONS) {
+            for (ButtonState state : BUTTONS.values()) {
+                if (state != null && state.service.getApplicationContext() == appContext) {
+                    unique.add(state.button);
                 }
             }
         }
-        for (View view : snapshot) {
-            view.post(() -> {
-                if (!visible) {
-                    synchronized (CAPTURE_HIDDEN_VIEWS) {
-                        if (!CAPTURE_HIDDEN_VIEWS.containsKey(view)) {
-                            CAPTURE_HIDDEN_VIEWS.put(view, view.getVisibility());
-                        }
-                    }
-                    view.setVisibility(View.INVISIBLE);
-                } else {
-                    Integer previous;
-                    synchronized (CAPTURE_HIDDEN_VIEWS) {
-                        previous = CAPTURE_HIDDEN_VIEWS.remove(view);
-                    }
-                    if (previous != null) view.setVisibility(previous);
-                }
-            });
+        return new ArrayList<>(unique);
+    }
+
+    private static boolean belongsTo(View view, Context appContext) {
+        return view != null && view.getContext().getApplicationContext() == appContext;
+    }
+
+    private static void hideForCapture(View view) {
+        if (view == null) return;
+        synchronized (CAPTURE_HIDDEN_VIEWS) {
+            if (!CAPTURE_HIDDEN_VIEWS.containsKey(view)) {
+                CAPTURE_HIDDEN_VIEWS.put(view, view.getVisibility());
+            }
+        }
+        if (view.getVisibility() != View.INVISIBLE) {
+            view.setVisibility(View.INVISIBLE);
+            view.invalidate();
+            if (view.getParent() instanceof View) ((View) view.getParent()).invalidate();
+        }
+    }
+
+    private static void restoreCaptureVisibility(View view) {
+        if (view == null) return;
+        Integer previous;
+        synchronized (CAPTURE_HIDDEN_VIEWS) {
+            previous = CAPTURE_HIDDEN_VIEWS.remove(view);
+        }
+        if (previous != null) {
+            view.setVisibility(previous);
+            view.invalidate();
         }
     }
 
@@ -150,7 +228,8 @@ public final class FloatingScreenshotButton {
     }
 
     private static void show(View widget) {
-        if (widget == null || !isEnabled(widget.getContext())) return;
+        if (widget == null || !isEnabled(widget.getContext())
+                || isCaptureSuppressed(widget.getContext())) return;
         synchronized (BUTTONS) {
             ButtonState existing = BUTTONS.get(widget);
             if (existing != null && existing.button.getParent() != null) return;

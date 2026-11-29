@@ -191,19 +191,14 @@ object TranslationScreenshotManager {
             mainHandler.postDelayed(timeout, 60_000L)
 
             try {
-                activeOverlay?.get()?.let {
-                    TranslationRegionEditor.setCaptureUiHidden(it, true)
-                }
-                FloatingScreenshotButton.onCaptureStarted(context)
-                // Allow the hidden toolbar and host floating icon to leave the
-                // composed display frame before requesting the next projection frame.
-                mainHandler.postDelayed({
+                val requestFrame = Runnable {
                     val stillPending = synchronized(pendingCaptures) {
                         pendingCaptures[service] === request && !request.timedOut
                     }
-                    if (!stillPending) return@postDelayed
+                    if (!stillPending) return@Runnable
                     try {
                         requestFreshFrame(capture)
+                        Log.i(TAG, "Fresh frame requested after two rendered frames with floating controls hidden")
                     } catch (t: Throwable) {
                         Log.e(TAG, "Could not request clean screenshot frame", t)
                         mainHandler.removeCallbacks(timeout)
@@ -213,7 +208,15 @@ object TranslationScreenshotManager {
                         restoreCaptureUi(request)
                         toast(context, "Не удалось запросить снимок: " + (t.message ?: "ошибка"))
                     }
-                }, 120L)
+                }
+                val prepareCapture = Runnable {
+                    activeOverlay?.get()?.let {
+                        TranslationRegionEditor.setCaptureUiHidden(it, true)
+                    }
+                    FloatingScreenshotButton.onCaptureStarted(context, requestFrame)
+                }
+                if (Looper.myLooper() == Looper.getMainLooper()) prepareCapture.run()
+                else mainHandler.post(prepareCapture)
                 toast(context, "Создаю снимок экрана…")
             } catch (t: Throwable) {
                 restoreCaptureUi(request)
@@ -315,15 +318,19 @@ object TranslationScreenshotManager {
     }
 
     private fun restoreCaptureUi(request: PendingCapture) {
-        try {
-            request.overlay?.get()?.let {
-                TranslationRegionEditor.setCaptureUiHidden(it, false)
+        val restore = Runnable {
+            try {
+                request.overlay?.get()?.let {
+                    TranslationRegionEditor.setCaptureUiHidden(it, false)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Could not restore editor toolbar after screenshot", t)
+            } finally {
+                FloatingScreenshotButton.onCaptureFinished(request.context)
             }
-        } catch (t: Throwable) {
-            Log.w(TAG, "Could not restore editor toolbar after screenshot", t)
-        } finally {
-            FloatingScreenshotButton.onCaptureFinished(request.context)
         }
+        if (Looper.myLooper() == Looper.getMainLooper()) restore.run()
+        else mainHandler.post(restore)
     }
 
     private fun resolveCaptureController(service: Any): Any? {
@@ -357,13 +364,33 @@ object TranslationScreenshotManager {
         if (service == null) return
         val request = synchronized(pendingCaptures) { pendingCaptures[service] } ?: return
         try {
-            FloatingScreenshotButton.onCaptureStarted(request.context)
             val capture = resolveCaptureController(service)
                 ?: throw IllegalStateException("Контроллер захвата экрана недоступен")
-            requestFreshFrame(capture)
-            Log.i(TAG, "Resumed pending source-only screenshot after projection permission")
+            FloatingScreenshotButton.onCaptureStarted(request.context, Runnable {
+                val stillPending = synchronized(pendingCaptures) {
+                    pendingCaptures[service] === request && !request.timedOut
+                }
+                if (!stillPending) return@Runnable
+                try {
+                    requestFreshFrame(capture)
+                    Log.i(TAG, "Resumed screenshot after two rendered frames with controls hidden")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Could not resume screenshot after projection permission", t)
+                    request.timeout?.let { mainHandler.removeCallbacks(it) }
+                    synchronized(pendingCaptures) {
+                        if (pendingCaptures[service] === request) pendingCaptures.remove(service)
+                    }
+                    restoreCaptureUi(request)
+                    toast(request.context, "Не удалось продолжить снимок: " + (t.message ?: "ошибка"))
+                }
+            })
         } catch (t: Throwable) {
-            Log.e(TAG, "Could not resume screenshot after projection permission", t)
+            Log.e(TAG, "Could not prepare screenshot after projection permission", t)
+            request.timeout?.let { mainHandler.removeCallbacks(it) }
+            synchronized(pendingCaptures) {
+                if (pendingCaptures[service] === request) pendingCaptures.remove(service)
+            }
+            restoreCaptureUi(request)
             toast(request.context, "Не удалось продолжить снимок: " + (t.message ?: "ошибка"))
         }
     }
