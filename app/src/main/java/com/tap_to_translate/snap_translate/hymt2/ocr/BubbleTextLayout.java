@@ -191,9 +191,9 @@ public final class BubbleTextLayout {
         int searchBottom = Math.min(area.bottom - glyphHeight, area.top + searchDistance);
         int offset = 0;
         while (offset < text.length() && Character.isWhitespace(text.charAt(offset))
-                && text.charAt(offset) != '\\n') offset++;
-        if (offset >= text.length() || text.charAt(offset) == '\\n') return null;
-        int paragraphEnd = text.indexOf('\\n', offset);
+                && text.charAt(offset) != '\n') offset++;
+        if (offset >= text.length() || text.charAt(offset) == '\n') return null;
+        int paragraphEnd = text.indexOf('\n', offset);
         if (paragraphEnd < 0) paragraphEnd = text.length();
         long bestScore = firstLineScore(current.get(0).text, 0);
         List<Line> bestLines = null;
@@ -231,7 +231,7 @@ public final class BubbleTextLayout {
                     && Character.isWhitespace(text.charAt(nextOffset))) nextOffset++;
             if (nextOffset >= paragraphEnd) {
                 nextOffset = paragraphEnd;
-                if (nextOffset < text.length() && text.charAt(nextOffset) == '\\n') nextOffset++;
+                if (nextOffset < text.length() && text.charAt(nextOffset) == '\n') nextOffset++;
             }
             String lineText = line.toString();
             long score = firstLineScore(lineText, y - area.top);
@@ -281,16 +281,16 @@ public final class BubbleTextLayout {
         int offset = startOffset;
 
         while (offset < text.length()) {
-            if (text.charAt(offset) == '\\n') {
+            if (text.charAt(offset) == '\n') {
                 offset++;
                 y += lineAdvance;
                 continue;
             }
             while (offset < text.length() && Character.isWhitespace(text.charAt(offset))
-                    && text.charAt(offset) != '\\n') offset++;
+                    && text.charAt(offset) != '\n') offset++;
             if (offset >= text.length()) break;
             if (y + glyphHeight > area.bottom) return null;
-            int paragraphEnd = text.indexOf('\\n', offset);
+            int paragraphEnd = text.indexOf('\n', offset);
             if (paragraphEnd < 0) paragraphEnd = text.length();
             boolean placed = false;
 
@@ -342,7 +342,7 @@ public final class BubbleTextLayout {
                 while (offset < paragraphEnd && Character.isWhitespace(text.charAt(offset))) offset++;
                 if (offset >= paragraphEnd) {
                     offset = paragraphEnd;
-                    if (offset < text.length() && text.charAt(offset) == '\\n') offset++;
+                    if (offset < text.length() && text.charAt(offset) == '\n') offset++;
                 }
                 y += lineAdvance;
                 placed = true;
