@@ -1342,7 +1342,84 @@ public final class RtDetrLiveBridge {
     }
 
     public static boolean hasBubbleMask(Object overlay) {
-        return overlay != null && OVERLAY_BUBBLE_MASKS.containsKey(overlay);
+        if (overlay == null) return false;
+        refreshOverlayAssociation(overlay);
+        DetectedRegion region = OVERLAY_BUBBLE_MASKS.get(overlay);
+        return region != null && region.maskDataView() != null;
+    }
+
+    public static Rect getEditableBubbleMaskBounds(Object overlay) {
+        if (overlay == null) return null;
+        refreshOverlayAssociation(overlay);
+        DetectedRegion region = OVERLAY_BUBBLE_MASKS.get(overlay);
+        return region == null ? null : region.getBounds();
+    }
+
+    public static byte[] getEditableBubbleMaskData(Object overlay) {
+        if (overlay == null) return null;
+        refreshOverlayAssociation(overlay);
+        DetectedRegion region = OVERLAY_BUBBLE_MASKS.get(overlay);
+        return region == null ? null : region.getMaskData();
+    }
+
+    /** Apply edits to the current page mask and regenerate every local crop derived from it. */
+    public static boolean updateEditableBubbleMask(Object overlay, Rect expectedBounds,
+            byte[] editedLocalMask) {
+        if (overlay == null || expectedBounds == null || editedLocalMask == null) return false;
+        refreshOverlayAssociation(overlay);
+        DetectedRegion local = OVERLAY_BUBBLE_MASKS.get(overlay);
+        List<DetectedRegion> source = OVERLAY_MASK_SOURCES.get(overlay);
+        if (local == null || source == null) return false;
+        Rect localBounds = local.getBounds();
+        if (!localBounds.equals(expectedBounds)
+                || editedLocalMask.length != local.getMaskWidth() * local.getMaskHeight()) {
+            Log.w(TAG, "Manual BubblePop edit rejected: mask geometry changed during editing");
+            return false;
+        }
+        DetectedRegion pageMask = findPageBubbleMask(source);
+        if (pageMask == null) return false;
+        Rect pageBounds = pageMask.getBounds();
+        byte[] pagePixels = pageMask.getMaskData();
+        int pageWidth = pageMask.getMaskWidth();
+        int pageHeight = pageMask.getMaskHeight();
+        int localWidth = local.getMaskWidth();
+        if (pagePixels == null || pageWidth != pageBounds.width()
+                || pageHeight != pageBounds.height()) return false;
+
+        Rect intersection = new Rect(localBounds);
+        if (!intersection.intersect(pageBounds)) return false;
+        int localX = intersection.left - localBounds.left;
+        int localY = intersection.top - localBounds.top;
+        int pageX = intersection.left - pageBounds.left;
+        int pageY = intersection.top - pageBounds.top;
+        int copyWidth = intersection.width();
+        int copyHeight = intersection.height();
+        for (int y = 0; y < copyHeight; y++) {
+            System.arraycopy(editedLocalMask, (localY + y) * localWidth + localX,
+                    pagePixels, (pageY + y) * pageWidth + pageX, copyWidth);
+        }
+        if (!pageMask.replaceMaskData(pagePixels)) return false;
+        BubbleTextLayout.invalidateMaskCaches(pageMask);
+
+        ArrayList<Map.Entry<Object, List<DetectedRegion>>> affected = new ArrayList<>();
+        synchronized (OVERLAY_MASK_SOURCES) {
+            for (Map.Entry<Object, List<DetectedRegion>> entry : OVERLAY_MASK_SOURCES.entrySet()) {
+                if (entry.getValue() == source) affected.add(entry);
+            }
+        }
+        int rebuilt = 0;
+        for (Map.Entry<Object, List<DetectedRegion>> entry : affected) {
+            Rect bounds = readOverlayBounds(entry.getKey());
+            if (bounds == null) continue;
+            DetectedRegion replacement = createOverlayBubbleMask(bounds, source);
+            if (replacement != null) {
+                DetectedRegion previous = OVERLAY_BUBBLE_MASKS.put(entry.getKey(), replacement);
+                BubbleTextLayout.invalidateMaskCaches(previous);
+                rebuilt++;
+            }
+        }
+        Log.i(TAG, "Manual BubblePop mask applied to current frame; local masks rebuilt=" + rebuilt);
+        return true;
     }
 
     /**

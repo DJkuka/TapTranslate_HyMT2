@@ -11,7 +11,7 @@ public final class DetectedRegion {
     private final float confidence;
     private final float[] contour;
     private final float[] maskCoefficients;
-    private final byte[] maskData;
+    private volatile byte[] maskData;
     private final int maskWidth;
     private final int maskHeight;
 
@@ -68,8 +68,18 @@ public final class DetectedRegion {
     public float[] getMaskCoefficients() {
         return maskCoefficients == null ? null : Arrays.copyOf(maskCoefficients, maskCoefficients.length);
     }
-    public byte[] getMaskData() { return maskData == null ? null : Arrays.copyOf(maskData, maskData.length); }
+    public byte[] getMaskData() {
+        byte[] current = maskData;
+        return current == null ? null : Arrays.copyOf(current, current.length);
+    }
     byte[] maskDataView() { return maskData; }
+
+    synchronized boolean replaceMaskData(byte[] updated) {
+        if (updated == null || maskWidth <= 0 || maskHeight <= 0
+                || updated.length != maskWidth * maskHeight) return false;
+        maskData = Arrays.copyOf(updated, updated.length);
+        return true;
+    }
     public int getMaskWidth() { return maskWidth; }
     public int getMaskHeight() { return maskHeight; }
 }

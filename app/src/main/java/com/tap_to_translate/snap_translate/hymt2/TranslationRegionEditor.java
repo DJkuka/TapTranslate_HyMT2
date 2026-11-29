@@ -32,12 +32,15 @@ import android.widget.Toast;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+
+import com.tap_to_translate.snap_translate.hymt2.ocr.RtDetrLiveBridge;
 
 /**
  * Edits the geometry and translated text of existing host overlay regions.
@@ -83,6 +86,15 @@ public final class TranslationRegionEditor {
             fontButton.setMinimumWidth(0);
             fontButton.setPadding(Math.round(dp(root.getContext(), 5)), 0,
                     Math.round(dp(root.getContext(), 5)), 0);
+            Button maskButton = new Button(root.getContext());
+            maskButton.setVisibility(View.GONE);
+            maskButton.setText("Маска");
+            maskButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            maskButton.setAllCaps(false);
+            maskButton.setMinWidth(0);
+            maskButton.setMinimumWidth(0);
+            maskButton.setPadding(Math.round(dp(root.getContext(), 5)), 0,
+                    Math.round(dp(root.getContext(), 5)), 0);
             CheckBox forceFreeText = new CheckBox(root.getContext());
             forceFreeText.setVisibility(View.GONE);
             forceFreeText.setText("");
@@ -96,6 +108,10 @@ public final class TranslationRegionEditor {
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
                 toolbar.addView(fontButton, Math.max(0, insertAt), fontParams);
+                ViewGroup.LayoutParams maskParams = new ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                toolbar.addView(maskButton, Math.max(0, insertAt + 1), maskParams);
                 ViewGroup.LayoutParams checkboxParams = new ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -103,13 +119,15 @@ public final class TranslationRegionEditor {
             } else {
                 forceFreeText.setVisibility(View.GONE);
                 fontButton.setVisibility(View.GONE);
+                maskButton.setVisibility(View.GONE);
             }
             if (!(content instanceof ViewGroup) || edit == null || delete == null) {
                 Log.w(TAG, "Cannot bind region editor: toolbar or content view is missing");
                 return;
             }
 
-            State state = new State(root, (ViewGroup) content, edit, delete, editText, opacity, forceFreeText, fontButton);
+            State state = new State(root, (ViewGroup) content, edit, delete, editText, opacity,
+                    forceFreeText, fontButton, maskButton);
             SelectionOverlay overlay = new SelectionOverlay(root.getContext(), state);
             state.overlay = overlay;
             overlay.setVisibility(View.GONE);
@@ -147,6 +165,7 @@ public final class TranslationRegionEditor {
             state.addRegionButton = addRegion;
             state.textPlacementButton = textPlacement;
             fontButton.setOnClickListener(v -> choosePanelFont(state));
+            maskButton.setOnClickListener(v -> toggleMaskEditor(state));
         state.forceFreeTextCheckBox = forceFreeText;
         forceFreeText.setVisibility(View.GONE);
         forceFreeText.setOnCheckedChangeListener((button, checked) -> {
@@ -308,6 +327,7 @@ public final class TranslationRegionEditor {
     }
 
     private static void exitEditing(State state) {
+        closeMaskEditor(state, false);
         state.editing = false;
         state.transformMode = false;
         state.textTransformMode = false;
@@ -579,6 +599,22 @@ public final class TranslationRegionEditor {
         if (state.fontButton != null) {
             state.fontButton.setVisibility(state.editing && count > 0 ? View.VISIBLE : View.GONE);
             state.fontButton.setEnabled(state.editing && count > 0);
+        }
+        boolean maskEditing = state.maskEditor != null;
+        if (state.maskButton != null) {
+            state.maskButton.setVisibility(bubbleRegion && !maskEditing ? View.VISIBLE : View.GONE);
+            state.maskButton.setEnabled(bubbleRegion && !maskEditing);
+            state.maskButton.setAlpha(bubbleRegion && !maskEditing ? 1.0f : 0.35f);
+            state.maskButton.setContentDescription("Ручная коррекция маски BubblePop");
+        }
+        if (maskEditing) {
+            state.deleteButton.setVisibility(View.GONE);
+            if (state.editTextButton != null) state.editTextButton.setVisibility(View.GONE);
+            if (state.addRegionButton != null) state.addRegionButton.setVisibility(View.GONE);
+            if (state.textPlacementButton != null) state.textPlacementButton.setVisibility(View.GONE);
+            if (state.opacityButton != null) state.opacityButton.setVisibility(View.GONE);
+            if (state.forceFreeTextCheckBox != null) state.forceFreeTextCheckBox.setVisibility(View.GONE);
+            if (state.fontButton != null) state.fontButton.setVisibility(View.GONE);
         }
         if (state.forceFreeTextCheckBox != null) {
             state.forceFreeTextCheckBox.setVisibility(oneRegion ? View.VISIBLE : View.GONE);
@@ -1113,6 +1149,8 @@ public final class TranslationRegionEditor {
         final View opacityButton;
         CheckBox forceFreeTextCheckBox;
         final Button fontButton;
+        final Button maskButton;
+        MaskEditorOverlay maskEditor;
         boolean syncingFreeTextCheckBox;
         final IdentityHashMap<Object, Boolean> selected = new IdentityHashMap<>();
         final IdentityHashMap<Object, String> originalTexts = new IdentityHashMap<>();
@@ -1125,7 +1163,7 @@ public final class TranslationRegionEditor {
 
         State(View root, ViewGroup content, View editButton, View deleteButton,
                 View editTextButton, View opacityButton, CheckBox forceFreeTextCheckBox,
-                Button fontButton) {
+                Button fontButton, Button maskButton) {
             this.root = root;
             this.content = content;
             this.editButton = editButton;
@@ -1134,6 +1172,327 @@ public final class TranslationRegionEditor {
             this.opacityButton = opacityButton;
             this.forceFreeTextCheckBox = forceFreeTextCheckBox;
             this.fontButton = fontButton;
+            this.maskButton = maskButton;
+        }
+    }
+
+    private static void toggleMaskEditor(State state) {
+        if (!state.editing || state.selected.size() != 1) return;
+        if (state.maskEditor != null) {
+            closeMaskEditor(state, false);
+            return;
+        }
+        Object target = state.selected.keySet().iterator().next();
+        Rect bounds = RtDetrLiveBridge.getEditableBubbleMaskBounds(target);
+        byte[] mask = RtDetrLiveBridge.getEditableBubbleMaskData(target);
+        if (bounds == null || mask == null || mask.length != bounds.width() * bounds.height()) {
+            toast(state.root, "Для этой области маска BubblePop недоступна");
+            updateSelectionButtons(state);
+            return;
+        }
+        MaskEditorOverlay active = new MaskEditorOverlay(state.root.getContext(), state,
+                target, bounds, mask);
+        state.maskEditor = active;
+        state.overlay.setVisibility(View.GONE);
+        state.content.addView(active, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        active.bringToFront();
+        active.invalidate();
+        updateSelectionButtons(state);
+        toast(state.root, "Зелёная область — маска. Рисуйте внутри рамки бабла");
+        Log.i(TAG, "BubblePop manual mask editor opened; size="
+                + bounds.width() + "x" + bounds.height());
+    }
+
+    private static void closeMaskEditor(State state, boolean apply) {
+        MaskEditorOverlay active = state.maskEditor;
+        if (active == null) return;
+        if (apply) {
+            if (!RtDetrLiveBridge.updateEditableBubbleMask(
+                    active.target, active.maskBounds, active.getDraftMask())) {
+                toast(state.root, "Не удалось применить маску. Попробуйте ещё раз");
+                return;
+            }
+            refreshRenderers(state);
+            toast(state.root, "Коррекция маски применена к текущей странице");
+        }
+        state.maskEditor = null;
+        state.content.removeView(active);
+        state.overlay.setVisibility(state.editing ? View.VISIBLE : View.GONE);
+        state.overlay.invalidate();
+        updateSelectionButtons(state);
+    }
+
+    /** Finger-paint editor for the selected bubble's current-frame mask. */
+    private static final class MaskEditorOverlay extends View {
+        private static final int MAX_UNDO = 5;
+        private final State state;
+        final Object target;
+        final Rect maskBounds;
+        private final byte[] originalMask;
+        private byte[] draftMask;
+        private final ArrayDeque<byte[]> undo = new ArrayDeque<>();
+        private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint barPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint buttonPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint cursorPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private Bitmap preview;
+        private boolean eraseMode;
+        private boolean drawing;
+        private boolean strokeChanged;
+        private float previousX;
+        private float previousY;
+        private float cursorX;
+        private float cursorY;
+        private boolean cursorVisible;
+        private int brushDp = 12;
+        private int brushRadiusPx;
+        private int pressedControl = -1;
+        private final float barHeight;
+        private final float[] weights = {1.2f, 1.05f, 0.52f, 0.88f, 0.52f, 0.82f, 0.82f, 0.92f, 0.82f};
+        private final String[] labels = {"Добавить", "Стереть", "−", "Кисть 12", "+", "Назад", "Сброс", "Готово", "Отмена"};
+
+        MaskEditorOverlay(Context context, State state, Object target, Rect bounds, byte[] mask) {
+            super(context);
+            this.state = state;
+            this.target = target;
+            this.maskBounds = new Rect(bounds);
+            this.originalMask = mask.clone();
+            this.draftMask = mask.clone();
+            this.barHeight = dp(context, 64f);
+            this.brushRadiusPx = Math.max(2, Math.round(dp(context, brushDp)));
+            setClickable(true);
+            setFocusable(false);
+            borderPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setStrokeWidth(dp(context, 1.5f));
+            borderPaint.setColor(0xCC39D98A);
+            barPaint.setColor(0xE6202020);
+            textPaint.setColor(Color.WHITE);
+            textPaint.setTextSize(dp(context, 10.5f));
+            textPaint.setTypeface(Typeface.DEFAULT_BOLD);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            cursorPaint.setStyle(Paint.Style.STROKE);
+            cursorPaint.setStrokeWidth(dp(context, 2f));
+            cursorPaint.setColor(Color.WHITE);
+            rebuildPreview();
+        }
+
+        byte[] getDraftMask() { return draftMask.clone(); }
+
+        private int undoLimit() {
+            if (draftMask.length >= 4_000_000) return 1;
+            if (draftMask.length >= 1_500_000) return 2;
+            return MAX_UNDO;
+        }
+
+        private void rebuildPreview() {
+            if (preview != null && !preview.isRecycled()) preview.recycle();
+            preview = Bitmap.createBitmap(maskBounds.width(), maskBounds.height(),
+                    Bitmap.Config.ALPHA_8);
+            preview.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(draftMask.clone()));
+            bitmapPaint.setColorFilter(new android.graphics.PorterDuffColorFilter(
+                    0x7739D98A, android.graphics.PorterDuff.Mode.SRC_IN));
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            if (preview != null && !preview.isRecycled()) {
+                canvas.drawBitmap(preview, maskBounds.left, maskBounds.top, bitmapPaint);
+            }
+            canvas.drawRect(maskBounds, borderPaint);
+            if (cursorVisible) canvas.drawCircle(cursorX, cursorY, brushRadiusPx, cursorPaint);
+            drawControls(canvas);
+        }
+
+        private void drawControls(Canvas canvas) {
+            float top = Math.max(0f, getHeight() - barHeight);
+            canvas.drawRect(0f, top, getWidth(), getHeight(), barPaint);
+            float total = 0f;
+            for (float weight : weights) total += weight;
+            float x = 0f;
+            for (int i = 0; i < weights.length; i++) {
+                float width = getWidth() * weights[i] / total;
+                RectF button = new RectF(x + dp(getContext(), 2f), top + dp(getContext(), 8f),
+                        x + width - dp(getContext(), 2f), getHeight() - dp(getContext(), 8f));
+                int color = 0xFF444444;
+                if (i == 0 && !eraseMode) color = 0xFF167A55;
+                else if (i == 1 && eraseMode) color = 0xFF9A4A30;
+                else if (i == 7) color = 0xFF176B45;
+                buttonPaint.setColor(color);
+                canvas.drawRoundRect(button, dp(getContext(), 5f), dp(getContext(), 5f), buttonPaint);
+                String label = i == 3 ? "Кисть " + brushDp : labels[i];
+                canvas.drawText(label, button.centerX(),
+                        button.centerY() - (textPaint.ascent() + textPaint.descent()) / 2f,
+                        textPaint);
+                x += width;
+            }
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            float x = event.getX();
+            float y = event.getY();
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    cursorX = x;
+                    cursorY = y;
+                    cursorVisible = true;
+                    if (y >= getHeight() - barHeight) {
+                        pressedControl = controlAt(x);
+                        invalidate();
+                        return true;
+                    }
+                    if (!maskBounds.contains(Math.round(x), Math.round(y))) return true;
+                    pushUndo();
+                    drawing = true;
+                    strokeChanged = paintSegment(x, y, x, y);
+                    previousX = x;
+                    previousY = y;
+                    rebuildPreview();
+                    invalidate();
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    cursorX = x;
+                    cursorY = y;
+                    if (drawing) {
+                        strokeChanged |= paintSegment(previousX, previousY, x, y);
+                        previousX = x;
+                        previousY = y;
+                        rebuildPreview();
+                    }
+                    invalidate();
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    if (pressedControl >= 0) {
+                        int control = pressedControl;
+                        pressedControl = -1;
+                        handleControl(control);
+                    } else if (drawing) {
+                        drawing = false;
+                        if (!strokeChanged && !undo.isEmpty()) undo.removeLast();
+                        invalidate();
+                    }
+                    cursorVisible = false;
+                    performClick();
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    drawing = false;
+                    pressedControl = -1;
+                    cursorVisible = false;
+                    invalidate();
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        private int controlAt(float x) {
+            float total = 0f;
+            for (float weight : weights) total += weight;
+            float cursor = 0f;
+            for (int i = 0; i < weights.length; i++) {
+                cursor += getWidth() * weights[i] / total;
+                if (x <= cursor) return i;
+            }
+            return weights.length - 1;
+        }
+
+        private void handleControl(int control) {
+            switch (control) {
+                case 0: eraseMode = false; break;
+                case 1: eraseMode = true; break;
+                case 2:
+                    brushDp = Math.max(3, brushDp - 2);
+                    brushRadiusPx = Math.max(2, Math.round(dp(getContext(), brushDp)));
+                    break;
+                case 4:
+                    brushDp = Math.min(48, brushDp + 2);
+                    brushRadiusPx = Math.max(2, Math.round(dp(getContext(), brushDp)));
+                    break;
+                case 5:
+                    if (!undo.isEmpty()) {
+                        draftMask = undo.removeLast();
+                        rebuildPreview();
+                    } else {
+                        Toast.makeText(getContext(), "Отменять больше нечего", Toast.LENGTH_SHORT).show();
+                    }
+                    break;
+                case 6:
+                    pushUndo();
+                    draftMask = originalMask.clone();
+                    undo.clear();
+                    rebuildPreview();
+                    break;
+                case 7:
+                    closeMaskEditor(state, true);
+                    return;
+                case 8:
+                    closeMaskEditor(state, false);
+                    return;
+                default: break;
+            }
+            invalidate();
+        }
+
+        private void pushUndo() {
+            undo.addLast(draftMask.clone());
+            while (undo.size() > undoLimit()) undo.removeFirst();
+        }
+
+        private boolean paintSegment(float x0, float y0, float x1, float y1) {
+            float lx0 = x0 - maskBounds.left;
+            float ly0 = y0 - maskBounds.top;
+            float lx1 = x1 - maskBounds.left;
+            float ly1 = y1 - maskBounds.top;
+            float dx = lx1 - lx0;
+            float dy = ly1 - ly0;
+            float length = (float) Math.sqrt(dx * dx + dy * dy);
+            int steps = Math.max(1, (int) Math.ceil(length / Math.max(1f, brushRadiusPx * 0.45f)));
+            boolean changed = false;
+            for (int i = 0; i <= steps; i++) {
+                float t = i / (float) steps;
+                changed |= paintDisk(Math.round(lx0 + dx * t), Math.round(ly0 + dy * t));
+            }
+            return changed;
+        }
+
+        private boolean paintDisk(int centerX, int centerY) {
+            int radius = Math.max(1, brushRadiusPx);
+            int radiusSquared = radius * radius;
+            int left = Math.max(0, centerX - radius);
+            int right = Math.min(maskBounds.width() - 1, centerX + radius);
+            int top = Math.max(0, centerY - radius);
+            int bottom = Math.min(maskBounds.height() - 1, centerY + radius);
+            byte value = eraseMode ? (byte) 0 : (byte) 0xff;
+            boolean changed = false;
+            for (int y = top; y <= bottom; y++) {
+                int dy = y - centerY;
+                for (int x = left; x <= right; x++) {
+                    int dx = x - centerX;
+                    if (dx * dx + dy * dy > radiusSquared) continue;
+                    int index = y * maskBounds.width() + x;
+                    if (draftMask[index] != value) {
+                        draftMask[index] = value;
+                        changed = true;
+                    }
+                }
+            }
+            return changed;
+        }
+
+        @Override public boolean performClick() {
+            super.performClick();
+            return true;
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            super.onDetachedFromWindow();
+            if (preview != null && !preview.isRecycled()) {
+                preview.recycle();
+                preview = null;
+            }
+            undo.clear();
         }
     }
 

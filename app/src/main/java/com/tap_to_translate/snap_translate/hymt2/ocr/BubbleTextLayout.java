@@ -140,6 +140,15 @@ public final class BubbleTextLayout {
                 paint.setTextSize(low);
             }
             if (finalLines == null || finalLines.isEmpty()) return false;
+            if (wrap && finalLines.size() > 1) {
+                List<Line> improved = optimizeFirstLine(mask, maskWidth, maskHeight,
+                        maskBounds, area, source.toString(), paint, horizontalPadding,
+                        lineSpacing, allowOverflow, finalLines);
+                if (improved != null) {
+                    finalLines = improved;
+                    Log.i(TAG, "first_line_optimized words=" + countWords(finalLines.get(0).text));
+                }
+            }
             float finalSize = paint.getTextSize();
             android.graphics.Paint.FontMetrics fm = paint.getFontMetrics();
             float usedTop = finalLines.get(0).baseline + fm.ascent;
@@ -161,32 +170,130 @@ public final class BubbleTextLayout {
     private static List<Line> layout(byte[] mask, int width, int height, Rect maskBounds,
             Rect area, String text, TextPaint paint, int padding, boolean autoWrap,
             float lineSpacing, boolean allowOverflow) {
+        return layoutFrom(mask, width, height, maskBounds, area, text, paint, padding,
+                autoWrap, lineSpacing, allowOverflow, new ArrayList<Line>(), area.top, 0);
+    }
+
+    /**
+     * Search a few rows below a tapered balloon tip. A wider first line is chosen
+     * only when the whole remaining translation still fits at the same font size.
+     */
+    private static List<Line> optimizeFirstLine(byte[] mask, int width, int height,
+            Rect maskBounds, Rect area, String text, TextPaint paint, int padding,
+            float lineSpacing, boolean allowOverflow, List<Line> current) {
+        if (current == null || current.isEmpty() || text == null || text.length() == 0) return null;
+        android.graphics.Paint.FontMetrics fm = paint.getFontMetrics();
+        int glyphHeight = Math.max(1, (int) Math.ceil(fm.descent - fm.ascent + fm.leading));
+        int lineAdvance = Math.max(1, Math.round(glyphHeight
+                * Math.max(0.85f, Math.min(3.0f, lineSpacing))));
+        int scanStep = Math.max(1, glyphHeight / 4);
+        int searchDistance = Math.min(glyphHeight * 4, Math.max(glyphHeight, area.height() / 4));
+        int searchBottom = Math.min(area.bottom - glyphHeight, area.top + searchDistance);
+        int offset = 0;
+        while (offset < text.length() && Character.isWhitespace(text.charAt(offset))
+                && text.charAt(offset) != '\\n') offset++;
+        if (offset >= text.length() || text.charAt(offset) == '\\n') return null;
+        int paragraphEnd = text.indexOf('\\n', offset);
+        if (paragraphEnd < 0) paragraphEnd = text.length();
+        long bestScore = firstLineScore(current.get(0).text, 0);
+        List<Line> bestLines = null;
+
+        for (int y = area.top; y <= searchBottom; y += scanStep) {
+            int[] run = widestCommonRun(mask, width, height, maskBounds, area,
+                    y, glyphHeight, padding, allowOverflow);
+            if (run == null) continue;
+            float available = run[1] - run[0];
+            int firstWordEnd = wordEnd(text, offset, paragraphEnd);
+            if (firstWordEnd <= offset) break;
+            String firstWord = text.substring(offset, firstWordEnd);
+            if (paint.measureText(firstWord) > available + 0.5f) continue;
+
+            StringBuilder line = new StringBuilder(firstWord);
+            int cursor = firstWordEnd;
+            while (cursor < paragraphEnd) {
+                int nextStart = cursor;
+                while (nextStart < paragraphEnd
+                        && Character.isWhitespace(text.charAt(nextStart))) nextStart++;
+                if (nextStart >= paragraphEnd) {
+                    cursor = paragraphEnd;
+                    break;
+                }
+                int nextEnd = wordEnd(text, nextStart, paragraphEnd);
+                if (nextEnd <= nextStart) break;
+                String candidate = line.toString() + " " + text.substring(nextStart, nextEnd);
+                if (paint.measureText(candidate) > available + 0.5f) break;
+                line.append(' ').append(text, nextStart, nextEnd);
+                cursor = nextEnd;
+            }
+
+            int nextOffset = cursor;
+            while (nextOffset < paragraphEnd
+                    && Character.isWhitespace(text.charAt(nextOffset))) nextOffset++;
+            if (nextOffset >= paragraphEnd) {
+                nextOffset = paragraphEnd;
+                if (nextOffset < text.length() && text.charAt(nextOffset) == '\\n') nextOffset++;
+            }
+            String lineText = line.toString();
+            long score = firstLineScore(lineText, y - area.top);
+            if (score <= bestScore) continue;
+
+            float textWidth = paint.measureText(lineText);
+            ArrayList<Line> initial = new ArrayList<>();
+            initial.add(new Line(lineText,
+                    run[0] + (available - textWidth) / 2f, y - fm.ascent));
+            List<Line> complete = layoutFrom(mask, width, height, maskBounds, area,
+                    text, paint, padding, true, lineSpacing, allowOverflow,
+                    initial, y + lineAdvance, nextOffset);
+            if (complete != null) {
+                bestScore = score;
+                bestLines = complete;
+            }
+        }
+        return bestLines;
+    }
+
+    private static long firstLineScore(String text, int verticalOffset) {
+        return countWords(text) * 100000L + text.length() * 100L - verticalOffset;
+    }
+
+    private static int countWords(String text) {
+        if (text == null || text.trim().isEmpty()) return 0;
+        int count = 0;
+        boolean inWord = false;
+        for (int i = 0; i < text.length(); i++) {
+            boolean current = !Character.isWhitespace(text.charAt(i));
+            if (current && !inWord) count++;
+            inWord = current;
+        }
+        return count;
+    }
+
+    private static List<Line> layoutFrom(byte[] mask, int width, int height, Rect maskBounds,
+            Rect area, String text, TextPaint paint, int padding, boolean autoWrap,
+            float lineSpacing, boolean allowOverflow, ArrayList<Line> result,
+            int startY, int startOffset) {
         android.graphics.Paint.FontMetrics fm = paint.getFontMetrics();
         int glyphHeight = Math.max(1, (int) Math.ceil(fm.descent - fm.ascent + fm.leading));
         float safeLineSpacing = Math.max(0.85f, Math.min(3.0f, lineSpacing));
         int lineAdvance = Math.max(1, Math.round(glyphHeight * safeLineSpacing));
         int scanStep = Math.max(1, glyphHeight / 4);
-        int y = area.top;
-        int offset = 0;
-        ArrayList<Line> result = new ArrayList<>();
+        int y = startY;
+        int offset = startOffset;
 
         while (offset < text.length()) {
-            if (text.charAt(offset) == '\n') {
+            if (text.charAt(offset) == '\\n') {
                 offset++;
                 y += lineAdvance;
                 continue;
             }
             while (offset < text.length() && Character.isWhitespace(text.charAt(offset))
-                    && text.charAt(offset) != '\n') offset++;
+                    && text.charAt(offset) != '\\n') offset++;
             if (offset >= text.length()) break;
             if (y + glyphHeight > area.bottom) return null;
-
-            int paragraphEnd = text.indexOf('\n', offset);
+            int paragraphEnd = text.indexOf('\\n', offset);
             if (paragraphEnd < 0) paragraphEnd = text.length();
-
-            // Build lines from complete words only. Never let breakText() split the
-            // first word (or any later word) at an arbitrary character boundary.
             boolean placed = false;
+
             while (!placed && y + glyphHeight <= area.bottom) {
                 int[] run = widestCommonRun(mask, width, height, maskBounds, area,
                         y, glyphHeight, padding, allowOverflow);
@@ -201,8 +308,6 @@ public final class BubbleTextLayout {
                     break;
                 }
                 String firstWord = text.substring(offset, firstWordEnd);
-                // A word that is too wide for this row is retried lower in the
-                // balloon, where an irregular mask may provide a wider interval.
                 if (paint.measureText(firstWord) > available + 0.5f) {
                     y += scanStep;
                     continue;
@@ -230,14 +335,14 @@ public final class BubbleTextLayout {
                 String lineText = line.toString();
                 float textWidth = paint.measureText(lineText);
                 if (textWidth > available + 0.5f) return null;
-                float x = run[0] + (available - textWidth) / 2f;
-                result.add(new Line(lineText, x, y - fm.ascent));
+                result.add(new Line(lineText, run[0] + (available - textWidth) / 2f,
+                        y - fm.ascent));
 
                 offset = cursor;
                 while (offset < paragraphEnd && Character.isWhitespace(text.charAt(offset))) offset++;
                 if (offset >= paragraphEnd) {
                     offset = paragraphEnd;
-                    if (offset < text.length() && text.charAt(offset) == '\n') offset++;
+                    if (offset < text.length() && text.charAt(offset) == '\\n') offset++;
                 }
                 y += lineAdvance;
                 placed = true;
@@ -381,6 +486,16 @@ public final class BubbleTextLayout {
             bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(inner));
             INNER_BACKGROUND_MASK_BITMAPS.put(region, bitmap);
             return bitmap;
+        }
+    }
+
+    static void invalidateMaskCaches(DetectedRegion region) {
+        if (region == null) return;
+        synchronized (MASK_BITMAPS) {
+            MASK_BITMAPS.remove(region);
+        }
+        synchronized (INNER_BACKGROUND_MASK_BITMAPS) {
+            INNER_BACKGROUND_MASK_BITMAPS.remove(region);
         }
     }
 

@@ -574,6 +574,16 @@ jobs:
             echo "Screenshot button must not intercept the host floating icon gesture listener" >&2
             exit 1
           fi
+          mask_editor="$(find_one_smali 'com/tap_to_translate/snap_translate/hymt2/TranslationRegionEditor\$MaskEditorOverlay.smali')"
+          bubble_layout="$(find_one_smali com/tap_to_translate/snap_translate/hymt2/ocr/BubbleTextLayout.smali)"
+          detected_region="$(find_one_smali com/tap_to_translate/snap_translate/hymt2/ocr/DetectedRegion.smali)"
+          live_bridge="$(find_one_smali com/tap_to_translate/snap_translate/hymt2/ocr/RtDetrLiveBridge.smali)"
+          grep -q 'getEditableBubbleMaskData' "$live_bridge"
+          grep -q 'updateEditableBubbleMask' "$live_bridge"
+          grep -q 'replaceMaskData' "$detected_region"
+          grep -q 'optimizeFirstLine' "$bubble_layout"
+          grep -q 'paintDisk' "$mask_editor"
+          grep -q 'MAX_UNDO' "$mask_editor"
           grep -q 'PanelFontStore;->setFont' "$editor"
           grep -q 'choosePanelFont' "$editor"
           grep -q 'PanelFontStore;->apply' "$renderer_f"
