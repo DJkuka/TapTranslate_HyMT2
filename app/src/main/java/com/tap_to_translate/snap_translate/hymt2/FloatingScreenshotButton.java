@@ -186,12 +186,35 @@ public final class FloatingScreenshotButton {
         return view != null && view.getContext().getApplicationContext() == appContext;
     }
 
+    private static ButtonState findButtonState(View view) {
+        synchronized (BUTTONS) {
+            for (ButtonState state : BUTTONS.values()) {
+                if (state != null && state.button == view) return state;
+            }
+        }
+        return null;
+    }
+
     private static void hideForCapture(View view) {
         if (view == null) return;
         synchronized (CAPTURE_HIDDEN_VIEWS) {
             if (!CAPTURE_HIDDEN_VIEWS.containsKey(view)) {
                 CAPTURE_HIDDEN_VIEWS.put(view, view.getVisibility());
             }
+        }
+        ButtonState camera = findButtonState(view);
+        if (camera != null) {
+            // FLAG_SECURE windows can appear as black rectangles when merely
+            // set INVISIBLE. Remove the secure window from WindowManager entirely.
+            try {
+                if (camera.button.getParent() != null) {
+                    camera.windowManager.removeView(camera.button);
+                }
+                camera.captureDetached = true;
+            } catch (Throwable error) {
+                Log.w(TAG, "Could not detach secure camera window for capture", error);
+            }
+            return;
         }
         if (view.getVisibility() != View.INVISIBLE) {
             view.setVisibility(View.INVISIBLE);
@@ -205,6 +228,15 @@ public final class FloatingScreenshotButton {
         Integer previous;
         synchronized (CAPTURE_HIDDEN_VIEWS) {
             previous = CAPTURE_HIDDEN_VIEWS.remove(view);
+        }
+        ButtonState camera = findButtonState(view);
+        if (camera != null && camera.captureDetached) {
+            try {
+                camera.windowManager.addView(camera.button, camera.params);
+                camera.captureDetached = false;
+            } catch (Throwable error) {
+                Log.w(TAG, "Could not restore secure camera window after capture", error);
+            }
         }
         if (previous != null) {
             view.setVisibility(previous);
@@ -465,6 +497,7 @@ public final class FloatingScreenshotButton {
         int startX;
         int startY;
         boolean moved;
+        boolean captureDetached;
 
         ButtonState(Context service, WindowManager manager, ImageView button,
                     WindowManager.LayoutParams params, SharedPreferences preferences,

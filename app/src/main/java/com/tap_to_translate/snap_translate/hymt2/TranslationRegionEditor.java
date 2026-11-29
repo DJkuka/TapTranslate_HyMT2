@@ -1199,7 +1199,15 @@ public final class TranslationRegionEditor {
                 target, bounds, mask, pageBounds, pageMask);
         state.maskEditor = active;
         state.overlay.setVisibility(View.GONE);
-        state.content.addView(active, new ViewGroup.LayoutParams(
+        ViewParent maskHostParent = state.content.getParent();
+        if (!(maskHostParent instanceof ViewGroup)) {
+            state.maskEditor = null;
+            toast(state.root, "Не удалось открыть редактор маски поверх страницы");
+            state.overlay.setVisibility(View.VISIBLE);
+            return;
+        }
+        active.setOverlayHost((ViewGroup) maskHostParent);
+        ((ViewGroup) maskHostParent).addView(active, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         active.bringToFront();
         active.invalidate();
@@ -1223,7 +1231,7 @@ public final class TranslationRegionEditor {
         }
         active.restoreContentTransform();
         state.maskEditor = null;
-        state.content.removeView(active);
+        active.removeFromOverlayHost();
         state.overlay.setVisibility(state.editing ? View.VISIBLE : View.GONE);
         state.overlay.invalidate();
         updateSelectionButtons(state);
@@ -1236,6 +1244,7 @@ public final class TranslationRegionEditor {
     private static final class MaskEditorOverlay extends View {
         private static final int MAX_UNDO = 5;
         private final State state;
+        private ViewGroup overlayHost;
         final Object target;
         private final Rect bubbleBounds;
         private final Rect pageBounds;
@@ -1269,9 +1278,9 @@ public final class TranslationRegionEditor {
         private final float[] weights = {1.2f, 1.05f, 0.52f, 0.88f, 0.52f, 0.82f, 0.82f, 0.92f, 0.82f};
         private final String[] labels = {"Добавить", "Стереть", "−", "Кисть 12", "+", "Назад", "Сброс", "Готово", "Отмена"};
 
-        // The content View is zoomed as a whole, so the comic art and translated
-        // overlay stay aligned. Toolbar drawing is counter-transformed to remain
-        // fixed on screen, and touch points arrive in image-local coordinates.
+        // The page content is zoomed as a whole. This editor is a sibling of
+        // that content, so its controls stay in screen coordinates and only the
+        // mask preview/touch coordinates use the content transform.
         private final float savedScaleX;
         private final float savedScaleY;
         private final float savedTranslationX;
@@ -1414,8 +1423,10 @@ public final class TranslationRegionEditor {
             zoomScale = scale;
             minZoom = scale * 0.72f;
             maxZoom = Math.max(scale * 12f, scale + 1f);
-            contentTranslateX = centerX - bounds.exactCenterX() * scale;
-            contentTranslateY = centerY - bounds.exactCenterY() * scale;
+            float contentLeft = state.content.getLeft();
+            float contentTop = state.content.getTop();
+            contentTranslateX = centerX - contentLeft - bounds.exactCenterX() * scale;
+            contentTranslateY = centerY - contentTop - bounds.exactCenterY() * scale;
             applyContentTransform();
             invalidate();
         }
@@ -1427,6 +1438,13 @@ public final class TranslationRegionEditor {
             state.content.setScaleY(zoomScale);
             state.content.setTranslationX(contentTranslateX);
             state.content.setTranslationY(contentTranslateY);
+        }
+
+        void setOverlayHost(ViewGroup host) { overlayHost = host; }
+
+        void removeFromOverlayHost() {
+            if (overlayHost != null) overlayHost.removeView(this);
+            overlayHost = null;
         }
 
         private void restoreContentTransform() {
@@ -1449,6 +1467,10 @@ public final class TranslationRegionEditor {
 
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
+            int imageSave = canvas.save();
+            canvas.translate(state.content.getLeft() + contentTranslateX,
+                    state.content.getTop() + contentTranslateY);
+            canvas.scale(zoomScale, zoomScale);
             if (preview != null && !preview.isRecycled()) {
                 canvas.drawBitmap(preview, maskBounds.left, maskBounds.top, bitmapPaint);
             }
@@ -1457,18 +1479,9 @@ public final class TranslationRegionEditor {
                 float radius = dp(getContext(), brushDp) / Math.max(0.05f, zoomScale);
                 canvas.drawCircle(cursorX, cursorY, radius, cursorPaint);
             }
-            drawScreenControls(canvas);
-        }
-
-        /** Draw fixed-screen controls despite the transformed content parent. */
-        private void drawScreenControls(Canvas canvas) {
-            int save = canvas.save();
-            float inverse = 1f / Math.max(0.05f, zoomScale);
-            canvas.translate(-contentTranslateX * inverse, -contentTranslateY * inverse);
-            canvas.scale(inverse, inverse);
+            canvas.restoreToCount(imageSave);
             drawScopeControls(canvas);
             drawBrushControls(canvas);
-            canvas.restoreToCount(save);
         }
 
         private void drawScopeControls(Canvas canvas) {
@@ -1524,9 +1537,6 @@ public final class TranslationRegionEditor {
                     textPaint);
         }
 
-        private float screenX(float localX) { return localX * zoomScale + contentTranslateX; }
-        private float screenY(float localY) { return localY * zoomScale + contentTranslateY; }
-
         @Override public boolean onTouchEvent(MotionEvent event) {
             int action = event.getActionMasked();
             float x = event.getX();
@@ -1558,40 +1568,42 @@ public final class TranslationRegionEditor {
                 return true;
             }
 
-            float sx = screenX(x);
-            float sy = screenY(y);
+            float imageX = (x - state.content.getLeft() - contentTranslateX)
+                    / Math.max(0.05f, zoomScale);
+            float imageY = (y - state.content.getTop() - contentTranslateY)
+                    / Math.max(0.05f, zoomScale);
             switch (action) {
                 case MotionEvent.ACTION_DOWN:
-                    cursorX = x;
-                    cursorY = y;
+                    cursorX = imageX;
+                    cursorY = imageY;
                     cursorVisible = true;
-                    if (sy >= getHeight() - barHeight) {
-                        pressedControl = controlAt(sx);
+                    if (y >= getHeight() - barHeight) {
+                        pressedControl = controlAt(x);
                         invalidate();
                         return true;
                     }
-                    if (sy <= topBarHeight) {
-                        pressedTopControl = topControlAt(sx);
+                    if (y <= topBarHeight) {
+                        pressedTopControl = topControlAt(x);
                         invalidate();
                         return true;
                     }
-                    if (!maskBounds.contains(Math.round(x), Math.round(y))) return true;
+                    if (!maskBounds.contains(Math.round(imageX), Math.round(imageY))) return true;
                     pushUndo();
                     drawing = true;
-                    strokeChanged = paintSegment(x, y, x, y);
-                    previousX = x;
-                    previousY = y;
+                    strokeChanged = paintSegment(imageX, imageY, imageX, imageY);
+                    previousX = imageX;
+                    previousY = imageY;
                     rebuildPreview();
                     invalidate();
                     return true;
 
                 case MotionEvent.ACTION_MOVE:
-                    cursorX = x;
-                    cursorY = y;
+                    cursorX = imageX;
+                    cursorY = imageY;
                     if (drawing) {
-                        strokeChanged |= paintSegment(previousX, previousY, x, y);
-                        previousX = x;
-                        previousY = y;
+                        strokeChanged |= paintSegment(previousX, previousY, imageX, imageY);
+                        previousX = imageX;
+                        previousY = imageY;
                         rebuildPreview();
                     }
                     invalidate();
@@ -1630,31 +1642,33 @@ public final class TranslationRegionEditor {
         }
 
         private void updatePinchAnchor(MotionEvent event) {
-            float x0 = screenX(event.getX(0));
-            float y0 = screenY(event.getY(0));
-            float x1 = screenX(event.getX(1));
-            float y1 = screenY(event.getY(1));
+            float x0 = event.getX(0);
+            float y0 = event.getY(0);
+            float x1 = event.getX(1);
+            float y1 = event.getY(1);
             previousMidScreenX = (x0 + x1) * 0.5f;
             previousMidScreenY = (y0 + y1) * 0.5f;
             previousPinchDistance = (float) Math.hypot(x1 - x0, y1 - y0);
         }
 
         private void updatePinchTransform(MotionEvent event) {
-            float x0 = screenX(event.getX(0));
-            float y0 = screenY(event.getY(0));
-            float x1 = screenX(event.getX(1));
-            float y1 = screenY(event.getY(1));
+            float x0 = event.getX(0);
+            float y0 = event.getY(0);
+            float x1 = event.getX(1);
+            float y1 = event.getY(1);
             float midX = (x0 + x1) * 0.5f;
             float midY = (y0 + y1) * 0.5f;
             float distance = (float) Math.hypot(x1 - x0, y1 - y0);
             if (previousPinchDistance > 1f && distance > 1f) {
                 float nextScale = Math.max(minZoom, Math.min(maxZoom,
                         zoomScale * distance / previousPinchDistance));
-                float anchorX = (previousMidScreenX - contentTranslateX) / zoomScale;
-                float anchorY = (previousMidScreenY - contentTranslateY) / zoomScale;
+                float anchorX = (previousMidScreenX - state.content.getLeft()
+                        - contentTranslateX) / zoomScale;
+                float anchorY = (previousMidScreenY - state.content.getTop()
+                        - contentTranslateY) / zoomScale;
                 zoomScale = nextScale;
-                contentTranslateX = midX - anchorX * zoomScale;
-                contentTranslateY = midY - anchorY * zoomScale;
+                contentTranslateX = midX - state.content.getLeft() - anchorX * zoomScale;
+                contentTranslateY = midY - state.content.getTop() - anchorY * zoomScale;
                 applyContentTransform();
             }
             previousMidScreenX = midX;
