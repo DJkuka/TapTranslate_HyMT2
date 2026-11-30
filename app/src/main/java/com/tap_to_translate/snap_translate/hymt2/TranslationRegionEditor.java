@@ -498,64 +498,80 @@ public final class TranslationRegionEditor {
 
     private static void choosePanelFont(State state) {
         if (!state.editing || state.selected.isEmpty()) return;
-        final String[] labels = {
-                "По умолчанию", "TroubleSide", "Bubble Sans", "QR Ames Beta",
-                "Angeme Bold", "Angeme Regular", "QR Comic Beta", "ChillSide Comic",
-                "BadaBoom BB Cyrillic", "Caveat Bold", "Comic Relief", "Helsinki",
-                "Noto Sans Bold", "Noto Sans Medium", "Noto Sans Regular", "Noto Sans SemiBold",
-                "Roboto Bold", "Roboto Medium", "Roboto Regular",
-                "Takezo Black", "Takezo Bold", "Takezo Condensed", "Takezo Extra Black",
-                "Takezo ExtraTilt", "Takezo Italic", "Takezo Regular", "Takezo Tilt"
+        final Context context = state.root.getContext();
+        final ArrayList<String> labels = new ArrayList<>();
+        final ArrayList<String> fontIds = new ArrayList<>();
+
+        labels.add("По умолчанию");
+        fontIds.add(null);
+        String[][] builtIns = {
+                {"TroubleSide", "1Troubleside-Yq5W2.ttf"},
+                {"Bubble Sans", "2Bubble Sans 1.01.ttf"},
+                {"QR Ames Beta", "3QrAmesBetaRegular-E4xAWKommercial.ttf"},
+                {"Angeme Bold", "4Angeme-Bold.ttf"},
+                {"Angeme Regular", "4Angeme-Regular.ttf"},
+                {"QR Comic Beta", "5QrComicBetaRegular-ARAgm.ttf"},
+                {"ChillSide Comic", "6ChillsideComic-7OAyK.ttf"},
+                {"BadaBoom BB Cyrillic", "7BadaBoomBBCyrillic.ttf"},
+                {"Caveat Bold", "Caveat-Bold.ttf"},
+                {"Comic Relief", "ComicRelief.ttf"},
+                {"Helsinki", "Helsinki.ttf"},
+                {"Noto Sans Bold", "NotoSans-Bold.ttf"},
+                {"Noto Sans Medium", "NotoSans-Medium.ttf"},
+                {"Noto Sans Regular", "NotoSans-Regular.ttf"},
+                {"Noto Sans SemiBold", "NotoSans-SemiBold.ttf"},
+                {"Roboto Bold", "Roboto-Bold.ttf"},
+                {"Roboto Medium", "Roboto-Medium.ttf"},
+                {"Roboto Regular", "Roboto-Regular.ttf"},
+                {"Takezo Black", "TakezoBlack-wo8w8.ttf"},
+                {"Takezo Bold", "TakezoBold-xRdK0.ttf"},
+                {"Takezo Condensed", "TakezoCondensed-BLVVx.ttf"},
+                {"Takezo Extra Black", "TakezoExtraBlack-lxX9X.ttf"},
+                {"Takezo ExtraTilt", "TakezoExtratilt-XGz8d.ttf"},
+                {"Takezo Italic", "TakezoItalic-6R5qM.ttf"},
+                {"Takezo Regular", "TakezoRegular-pga01.ttf"},
+                {"Takezo Tilt", "TakezoTilt-ovdZ0.ttf"}
         };
-        final String[] assets = {
-                null,
-                "1Troubleside-Yq5W2.ttf",
-                "2Bubble Sans 1.01.ttf",
-                "3QrAmesBetaRegular-E4xAWKommercial.ttf",
-                "4Angeme-Bold.ttf",
-                "4Angeme-Regular.ttf",
-                "5QrComicBetaRegular-ARAgm.ttf",
-                "6ChillsideComic-7OAyK.ttf",
-                "7BadaBoomBBCyrillic.ttf",
-                "Caveat-Bold.ttf",
-                "ComicRelief.ttf",
-                "Helsinki.ttf",
-                "NotoSans-Bold.ttf",
-                "NotoSans-Medium.ttf",
-                "NotoSans-Regular.ttf",
-                "NotoSans-SemiBold.ttf",
-                "Roboto-Bold.ttf",
-                "Roboto-Medium.ttf",
-                "Roboto-Regular.ttf",
-                "TakezoBlack-wo8w8.ttf",
-                "TakezoBold-xRdK0.ttf",
-                "TakezoCondensed-BLVVx.ttf",
-                "TakezoExtraBlack-lxX9X.ttf",
-                "TakezoExtratilt-XGz8d.ttf",
-                "TakezoItalic-6R5qM.ttf",
-                "TakezoRegular-pga01.ttf",
-                "TakezoTilt-ovdZ0.ttf"
-        };
+        for (String[] font : builtIns) {
+            labels.add(font[0]);
+            fontIds.add(font[1]);
+        }
+        for (PanelFontStore.CustomFont font : PanelFontStore.listCustomFonts(context)) {
+            labels.add(font.displayName + " · пользовательский"
+                    + (font.supportsCyrillic ? "" : " · без кириллицы"));
+            fontIds.add("custom:" + font.fileName);
+        }
+
         ArrayAdapter<String> adapter = new ArrayAdapter<String>(
-                state.root.getContext(), android.R.layout.simple_list_item_1, labels) {
+                context, android.R.layout.simple_list_item_1, labels) {
+            private Typeface typefaceAt(int position) {
+                String id = fontIds.get(position);
+                if (id == null) return Typeface.DEFAULT;
+                if (id.startsWith("custom:")) {
+                    return PanelFontStore.loadCustomTypeface(context, id.substring(7));
+                }
+                return PanelFontStore.loadTypeface(context, id);
+            }
+
             @Override public View getView(int position, View convertView, ViewGroup parent) {
                 TextView view = (TextView) super.getView(position, convertView, parent);
-                view.setTypeface(assets[position] == null
-                        ? Typeface.DEFAULT
-                        : PanelFontStore.loadTypeface(state.root.getContext(), assets[position]));
+                view.setTypeface(typefaceAt(position));
                 view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-                view.setPadding(Math.round(dp(state.root.getContext(), 18)),
-                        Math.round(dp(state.root.getContext(), 10)),
-                        Math.round(dp(state.root.getContext(), 18)),
-                        Math.round(dp(state.root.getContext(), 10)));
+                view.setPadding(Math.round(dp(context, 18)),
+                        Math.round(dp(context, 10)),
+                        Math.round(dp(context, 18)),
+                        Math.round(dp(context, 10)));
                 return view;
             }
         };
-        AlertDialog dialog = new AlertDialog.Builder(state.root.getContext())
+        AlertDialog dialog = new AlertDialog.Builder(context)
                 .setTitle("Шрифт выбранных панелей")
                 .setAdapter(adapter, (d, which) -> {
-                    Typeface typeface = assets[which] == null ? null
-                            : PanelFontStore.loadTypeface(state.root.getContext(), assets[which]);
+                    String id = fontIds.get(which);
+                    Typeface typeface = id == null ? null
+                            : (id.startsWith("custom:")
+                                ? PanelFontStore.loadCustomTypeface(context, id.substring(7))
+                                : PanelFontStore.loadTypeface(context, id));
                     for (Object region : new ArrayList<Object>(state.selected.keySet())) {
                         PanelFontStore.setFont(region, typeface);
                     }
@@ -563,12 +579,20 @@ public final class TranslationRegionEditor {
                     toast(state.root, state.selected.size() == 1
                             ? "Шрифт панели изменён" : "Шрифт выбранных панелей изменён");
                 })
+                .setNeutralButton("Менеджер шрифтов", null)
                 .setNegativeButton("Отмена", null)
                 .create();
         if (dialog.getWindow() != null && android.os.Build.VERSION.SDK_INT >= 26) {
             dialog.getWindow().setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY);
         }
         dialog.show();
+        Button manage = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+        if (manage != null) {
+            manage.setOnClickListener(v -> {
+                dialog.dismiss();
+                FontManagerActivity.open(context);
+            });
+        }
     }
 
     private static void updateSelectionButtons(State state) {

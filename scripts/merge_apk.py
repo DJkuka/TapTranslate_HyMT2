@@ -149,6 +149,9 @@ OCR_SETTINGS_ACTIVITY = "com.tap_to_translate.snap_translate.hymt2.OcrSettingsAc
 PROFILE_ACTIVITY = "com.tap_to_translate.snap_translate.hymt2.DisplayProfilesActivity"
 PROFILE_ROW_ID_NAME = "display_profiles_row"
 PROFILE_ROW_ID = "0x7f0a04f3"
+FONT_MANAGER_ACTIVITY = "com.tap_to_translate.snap_translate.hymt2.FontManagerActivity"
+FONT_MANAGER_ROW_ID_NAME = "font_manager_row"
+FONT_MANAGER_ROW_ID = "0x7f0a04f4"
 PADDLE_OCR_NAME = "PP-OCRv6 (Comics)"
 MLKIT_OCR_NAME = "ML Kit (Device Text Recognition)"
 
@@ -1104,6 +1107,127 @@ def _remove_linear_layout_with_id(xml_text: str, view_id: str) -> tuple[str, boo
         raise RuntimeError(f"Could not find matching </LinearLayout> for @{view_id}")
     return xml_text[:match.start()] + xml_text[end:], True
 
+
+
+
+def patch_font_manager_resources(base: Path) -> None:
+    """Add the font manager entry to the app's primary Settings tab."""
+    layout = base / "res/layout/fragment_settings.xml"
+    text = layout.read_text(encoding="utf-8")
+    if FONT_MANAGER_ROW_ID_NAME not in text:
+        anchor = '<LinearLayout android:gravity="start|center" android:orientation="horizontal" android:id="@id/fragment_setting_ll_voice_settings"'
+        if text.count(anchor) != 1:
+            raise RuntimeError("Could not locate voice-settings row for the font manager")
+        row = f'''<LinearLayout android:gravity="start|center" android:orientation="horizontal" android:id="@id/{FONT_MANAGER_ROW_ID_NAME}" android:paddingLeft="15.0dip" android:paddingTop="15.0dip" android:paddingRight="15.0dip" android:paddingBottom="15.0dip" android:focusable="true" android:clickable="true" android:layout_width="fill_parent" android:layout_height="wrap_content" android:foreground="@drawable/fg_efftect">
+                <ImageView android:padding="5.0dip" android:layout_width="30.0dip" android:layout_height="30.0dip" android:layout_marginRight="10.0dip" android:src="@drawable/ic_download_svg" />
+                <TextView android:textSize="18.0dip" android:textColor="@color/cl_text_word" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Шрифты · менеджер библиотеки" />
+            </LinearLayout>
+            <View android:background="@color/cl_underLine" android:layout_width="fill_parent" android:layout_height="1.0dip" android:layout_marginLeft="25.0dip" android:layout_marginRight="25.0dip" />
+            '''
+        text = text.replace(anchor, row + anchor, 1)
+        layout.write_text(text, encoding="utf-8")
+
+    ids = base / "res/values/ids.xml"
+    id_text = ids.read_text(encoding="utf-8")
+    if FONT_MANAGER_ROW_ID_NAME not in id_text:
+        lines = id_text.splitlines(keepends=True)
+        indexes = [i for i, line in enumerate(lines) if f'name="{OCR_ROW_ID_NAME}"' in line]
+        if len(indexes) != 1:
+            raise RuntimeError("Could not locate OCR row ID in ids.xml")
+        lines.insert(indexes[0] + 1, f'    <item type="id" name="{FONT_MANAGER_ROW_ID_NAME}" />\n')
+        ids.write_text("".join(lines), encoding="utf-8")
+
+    public = base / "res/values/public.xml"
+    public_text = public.read_text(encoding="utf-8")
+    if FONT_MANAGER_ROW_ID_NAME not in public_text:
+        if re.search(r'id="' + FONT_MANAGER_ROW_ID + r'"', public_text):
+            raise RuntimeError("Font manager resource ID is already occupied")
+        lines = public_text.splitlines(keepends=True)
+        indexes = [i for i, line in enumerate(lines) if f'name="{OCR_ROW_ID_NAME}"' in line]
+        if len(indexes) != 1:
+            raise RuntimeError("Could not locate OCR row public ID")
+        lines.insert(indexes[0] + 1,
+                     f'    <public type="id" name="{FONT_MANAGER_ROW_ID_NAME}" id="{FONT_MANAGER_ROW_ID}" />\n')
+        public.write_text("".join(lines), encoding="utf-8")
+
+    if FONT_MANAGER_ROW_ID_NAME not in layout.read_text(encoding="utf-8"):
+        raise RuntimeError("Font manager Settings row was not added")
+    if FONT_MANAGER_ROW_ID_NAME not in ids.read_text(encoding="utf-8"):
+        raise RuntimeError("Font manager ID is not registered")
+    if FONT_MANAGER_ROW_ID_NAME not in public.read_text(encoding="utf-8"):
+        raise RuntimeError("Font manager public ID is not registered")
+
+
+def patch_font_manager_click(base: Path) -> None:
+    """Attach the user-font manager Activity to its main Settings row."""
+    fragment = base / "smali_classes3/mh/p.smali"
+    text = fragment.read_text(encoding="utf-8")
+    method_start = text.find(".method public final onViewCreated(Landroid/view/View;Landroid/os/Bundle;)V")
+    method_end = text.find(".end method", method_start)
+    if method_start < 0 or method_end < 0:
+        raise RuntimeError("Could not isolate primary settings onViewCreated")
+    method = text[method_start:method_end]
+    if "FontManagerClickListener" not in method:
+        anchor = "    return-void\n"
+        insert_at = method.rfind(anchor)
+        if insert_at < 0:
+            raise RuntimeError("Could not find end of main settings onViewCreated")
+        code = f'''    invoke-virtual {{p0}}, Landroidx/fragment/app/Fragment;->requireView()Landroid/view/View;
+
+    move-result-object v1
+
+    const v2, {FONT_MANAGER_ROW_ID}
+
+    invoke-virtual {{v1, v2}}, Landroid/view/View;->findViewById(I)Landroid/view/View;
+
+    move-result-object v1
+
+    new-instance v2, Lcom/tap_to_translate/snap_translate/hymt2/FontManagerClickListener;
+
+    invoke-direct {{v2, p0}}, Lcom/tap_to_translate/snap_translate/hymt2/FontManagerClickListener;-><init>(Lmh/p;)V
+
+    invoke-virtual {{v1, v2}}, Landroid/view/View;->setOnClickListener(Landroid/view/View$OnClickListener;)V
+
+'''
+        method = method[:insert_at] + code + method[insert_at:]
+        text = text[:method_start] + method + text[method_end:]
+        fragment.write_text(text, encoding="utf-8")
+
+    listener = base / "smali_classes5/com/tap_to_translate/snap_translate/hymt2/FontManagerClickListener.smali"
+    listener.parent.mkdir(parents=True, exist_ok=True)
+    listener.write_text('''.class public final Lcom/tap_to_translate/snap_translate/hymt2/FontManagerClickListener;
+.super Ljava/lang/Object;
+
+# interfaces
+.implements Landroid/view/View$OnClickListener;
+
+.field private final a:Lmh/p;
+
+.method public constructor <init>(Lmh/p;)V
+    .locals 0
+    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+    iput-object p1, p0, Lcom/tap_to_translate/snap_translate/hymt2/FontManagerClickListener;->a:Lmh/p;
+    return-void
+.end method
+
+.method public final onClick(Landroid/view/View;)V
+    .locals 3
+    iget-object v0, p0, Lcom/tap_to_translate/snap_translate/hymt2/FontManagerClickListener;->a:Lmh/p;
+    invoke-virtual {v0}, Landroidx/fragment/app/Fragment;->requireContext()Landroid/content/Context;
+    move-result-object v0
+    new-instance v1, Landroid/content/Intent;
+    const-class v2, Lcom/tap_to_translate/snap_translate/hymt2/FontManagerActivity;
+    invoke-direct {v1, v0, v2}, Landroid/content/Intent;-><init>(Landroid/content/Context;Ljava/lang/Class;)V
+    invoke-virtual {v0, v1}, Landroid/content/Context;->startActivity(Landroid/content/Intent;)V
+    return-void
+.end method
+''', encoding="utf-8")
+
+    text = fragment.read_text(encoding="utf-8")
+    method_start = text.find(".method public final onViewCreated(Landroid/view/View;Landroid/os/Bundle;)V")
+    method_end = text.find(".end method", method_start)
+    if "FontManagerClickListener" not in text[method_start:method_end]:
+        raise RuntimeError("Font manager click listener was not installed")
 
 def patch_resources(base: Path) -> None:
     # Add Hy-MT2 row to the app's real Settings tab (fragment_settings.xml).
@@ -2146,6 +2270,8 @@ def patch_manifest(base: Path) -> None:
         activities.append(f'''        <activity android:name="{OCR_SETTINGS_ACTIVITY}" android:exported="false" android:theme="@style/AppThemeNoActionBar" android:label="OCR settings" />\n''')
     if PROFILE_ACTIVITY not in text:
         activities.append(f'''        <activity android:name="{PROFILE_ACTIVITY}" android:exported="false" android:theme="@style/AppThemeNoActionBar" android:label="Display profiles" />\n''')
+    if FONT_MANAGER_ACTIVITY not in text:
+        activities.append(f'''        <activity android:name="{FONT_MANAGER_ACTIVITY}" android:exported="false" android:theme="@style/AppThemeNoActionBar" android:label="Менеджер шрифтов" />\n''')
     if not activities:
         return
     if marker not in text:
@@ -2185,6 +2311,7 @@ def copy_package(helper_dirs: list[Path], base: Path, rel_prefixes: tuple[str, .
                     "com/tap_to_translate/snap_translate/hymt2/FloatingIconZOrderFix",
                     "com/tap_to_translate/snap_translate/hymt2/DisplayProfilesActivity",
                     "com/tap_to_translate/snap_translate/hymt2/DisplayProfilesStore",
+                    "com/tap_to_translate/snap_translate/hymt2/FontManagerActivity",
                     "com/tap_to_translate/snap_translate/hymt2/HomeOcrQuickSelector",
                     "com/tap_to_translate/snap_translate/hymt2/ManualSelectionTouchMode",
                     "com/tap_to_translate/snap_translate/hymt2/ocr/BubbleOverlayMasker",
@@ -2432,6 +2559,8 @@ def main() -> int:
     patch_ocr_settings_click(base)
     patch_resources(base)
     patch_ocr_resources(base)
+    patch_font_manager_resources(base)
+    patch_font_manager_click(base)
     patch_per_panel_fonts(base)
     patch_translation_region_editor(base)
     patch_floating_icon_z_order(base)

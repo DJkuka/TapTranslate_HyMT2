@@ -1,5 +1,7 @@
 package com.tap_to_translate.snap_translate.hymt2.ocr;
 
+import com.tap_to_translate.snap_translate.hymt2.PanelFontStore;
+
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Rect;
@@ -1378,6 +1380,7 @@ public final class RtDetrLiveBridge {
             android.graphics.Canvas canvas, Object overlay, CharSequence text,
             android.text.TextPaint paint, float minTextSize, float maxTextSize, int padding) {
         if (canvas == null || overlay == null || text == null || paint == null) return false;
+        CharSequence layoutText = PanelFontStore.resolvePanelText(overlay, text);
         try {
             if (getManualOverlayMask(overlay) != null) return false;
             if (enforceForcedFreeText(overlay)) return false;
@@ -1391,12 +1394,10 @@ public final class RtDetrLiveBridge {
             Context context = resolveContextFromOverlay(overlay);
             boolean autoWrap = context == null || context.getSharedPreferences(
                     OCR_PREFS, Context.MODE_PRIVATE).getBoolean(BUBBLE_AUTO_WRAP, true);
-            // Overflow beyond the detected speech balloon is a BubblePop-only
-            // behavior. The ordinary renderer keeps the historical mask boundary.
             boolean allowOverflow = context != null && isBubblePopPageMaskEnabled(context);
             return BubbleTextLayout.draw(canvas, region.maskDataView(),
                     region.getMaskWidth(), region.getMaskHeight(), region.getBounds(),
-                    overlayBounds, text, paint, minTextSize, maxTextSize, padding,
+                    overlayBounds, layoutText, paint, minTextSize, maxTextSize, padding,
                     autoWrap, transform[0], transform[1], transform[2],
                     transform.length > 3 ? transform[3] : 1.0f, allowOverflow);
         } catch (Throwable error) {
@@ -1410,6 +1411,7 @@ public final class RtDetrLiveBridge {
             CharSequence text, android.text.TextPaint paint,
             float minTextSize, float maxTextSize, int padding) {
         if (canvas == null || overlay == null || text == null || paint == null || text.length() == 0) return false;
+        CharSequence layoutText = PanelFontStore.resolvePanelText(overlay, text);
         try {
             boolean forcedFreeText = enforceForcedFreeText(overlay);
             DetectedRegion manualMask = getManualOverlayMask(overlay);
@@ -1419,7 +1421,7 @@ public final class RtDetrLiveBridge {
                 float[] manualTransform = BUBBLE_TEXT_TRANSFORMS.get(overlay);
                 if (manualTransform == null) manualTransform = new float[] {0f, 0f, 1f, 1f, 0f};
                 return drawFreeTextWithManualMask(canvas, manualMask, manualBounds,
-                        text, paint, minTextSize, maxTextSize, padding,
+                        layoutText, paint, minTextSize, maxTextSize, padding,
                         manualTransform[0], manualTransform[1], manualTransform[2],
                         manualTransform.length > 3 ? manualTransform[3] : 1.0f,
                         manualTransform.length > 4 ? manualTransform[4] : 0f);
@@ -1432,12 +1434,12 @@ public final class RtDetrLiveBridge {
             float[] transform = BUBBLE_TEXT_TRANSFORMS.get(overlay);
             if (transform == null) transform = new float[] {0f, 0f, 1f, 1f, 0f};
             if (forcedFreeText) {
-                return drawFreeTextWithBubbleOcclusion(canvas, overlay, bounds, text, paint,
+                return drawFreeTextWithBubbleOcclusion(canvas, overlay, bounds, layoutText, paint,
                         minTextSize, maxTextSize, padding, transform[0], transform[1],
                         transform[2], transform.length > 3 ? transform[3] : 1.0f,
                         transform.length > 4 ? transform[4] : 0f);
             }
-            return FreeTextLayout.draw(canvas, bounds, text, paint, minTextSize, maxTextSize,
+            return FreeTextLayout.draw(canvas, bounds, layoutText, paint, minTextSize, maxTextSize,
                     padding, transform[0], transform[1], transform[2],
                     transform.length > 3 ? transform[3] : 1.0f,
                     transform.length > 4 ? transform[4] : 0f);
