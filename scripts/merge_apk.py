@@ -1140,14 +1140,23 @@ def patch_font_manager_resources(base: Path) -> None:
     public = base / "res/values/public.xml"
     public_text = public.read_text(encoding="utf-8")
     if FONT_MANAGER_ROW_ID_NAME not in public_text:
-        if re.search(r'id="' + FONT_MANAGER_ROW_ID + r'"', public_text):
-            raise RuntimeError("Font manager resource ID is already occupied")
+        # The host APK's resource table already occupies the nearby IDs. Pick
+        # the first unused entry in the existing "id" type range instead of
+        # assuming a hard-coded resource number is free.
+        used_ids = set(re.findall(r'<public\\s+type="id"[^>]*\\bid="(0x[0-9a-fA-F]+)"', public_text))
+        candidate = 0x7f0a0000
+        while f"0x{candidate:08x}" in used_ids and candidate <= 0x7f0affff:
+            candidate += 1
+        if candidate > 0x7f0affff:
+            raise RuntimeError("No free resource IDs remain in the host id range")
+        global FONT_MANAGER_ROW_ID
+        FONT_MANAGER_ROW_ID = f"0x{candidate:08x}"
         lines = public_text.splitlines(keepends=True)
         indexes = [i for i, line in enumerate(lines) if f'name="{OCR_ROW_ID_NAME}"' in line]
         if len(indexes) != 1:
             raise RuntimeError("Could not locate OCR row public ID")
         lines.insert(indexes[0] + 1,
-                     f'    <public type="id" name="{FONT_MANAGER_ROW_ID_NAME}" id="{FONT_MANAGER_ROW_ID}" />\n')
+                     f'    <public type="id" name="{FONT_MANAGER_ROW_ID_NAME}" id="{FONT_MANAGER_ROW_ID}" />\\n')
         public.write_text("".join(lines), encoding="utf-8")
 
     if FONT_MANAGER_ROW_ID_NAME not in layout.read_text(encoding="utf-8"):
