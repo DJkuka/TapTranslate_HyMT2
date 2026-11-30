@@ -405,6 +405,9 @@ public final class TranslationRegionEditor {
             Object item = modelClass
                     .getConstructor(android.graphics.Rect.class, String.class)
                     .newInstance(bounds, "");
+            // A manually created panel owns a local, editable mask. It must not
+            // borrow a neighbouring OCR bubble's mask or depend on a page mask.
+            RtDetrLiveBridge.registerManualMaskOverlay(item);
             List<?> current = readList(state.root);
             ArrayList<Object> updated = current == null ? new ArrayList<>() : new ArrayList<Object>(current);
             updated.add(item);
@@ -451,6 +454,7 @@ public final class TranslationRegionEditor {
                 state.originalTexts.remove(item);
                 state.minimumResizeSizes.remove(item);
                 clearFreeTextBackgroundAlpha(item);
+                RtDetrLiveBridge.removeManualMaskOverlay(item);
             } else {
                 remaining.add(item);
             }
@@ -1185,15 +1189,53 @@ public final class TranslationRegionEditor {
             closeMaskEditor(state, false);
             return;
         }
-        // Preserve the established bubble-specific entry point when one real
-        // BubblePop speech-bubble panel is selected. Otherwise open the page mask
-        // directly, including when there are no selected panels at all.
-        if (state.selected.size() == 1
-                && hasBubbleMask(state.selected.keySet().iterator().next())) {
-            toggleMaskEditor(state);
-        } else {
-            openFullPageMaskEditor(state);
+        // Manually created panels have their own mask in panel-local coordinates.
+        // Keep that mask independent from the detector's page and bubble masks.
+        if (state.selected.size() == 1) {
+            Object selected = state.selected.keySet().iterator().next();
+            if (RtDetrLiveBridge.isManualMaskOverlay(selected)) {
+                openManualPanelMaskEditor(state, selected);
+                return;
+            }
+            if (hasBubbleMask(selected)) {
+                toggleMaskEditor(state);
+                return;
+            }
         }
+        // With no single selected panel, the button remains the independent
+        // full-page mask entry point.
+        openFullPageMaskEditor(state);
+    }
+
+    private static void openManualPanelMaskEditor(State state, Object target) {
+        Rect bounds = RtDetrLiveBridge.getEditableBubbleMaskBounds(target);
+        byte[] mask = RtDetrLiveBridge.getEditableBubbleMaskData(target);
+        if (bounds == null || mask == null
+                || mask.length != bounds.width() * bounds.height()) {
+            toast(state.root, "Локальная маска панели недоступна");
+            updateSelectionButtons(state);
+            return;
+        }
+        MaskEditorOverlay active = new MaskEditorOverlay(state.root.getContext(), state,
+                target, bounds, mask, bounds, mask, false, true);
+        state.maskEditor = active;
+        state.overlay.setVisibility(View.GONE);
+        ViewParent maskHostParent = state.content.getParent();
+        if (!(maskHostParent instanceof ViewGroup)) {
+            state.maskEditor = null;
+            toast(state.root, "Не удалось открыть редактор маски панели");
+            state.overlay.setVisibility(View.VISIBLE);
+            return;
+        }
+        active.setOverlayHost((ViewGroup) maskHostParent);
+        ((ViewGroup) maskHostParent).addView(active, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        active.bringToFront();
+        active.invalidate();
+        updateSelectionButtons(state);
+        toast(state.root, "Редактор локальной маски панели открыт");
+        Log.i(TAG, "Manual panel mask editor opened; size="
+                + bounds.width() + "x" + bounds.height());
     }
 
     private static void openFullPageMaskEditor(State state) {
@@ -1270,7 +1312,10 @@ public final class TranslationRegionEditor {
         MaskEditorOverlay active = state.maskEditor;
         if (active == null) return;
         if (apply) {
-            boolean updated = active.target == null
+            boolean updated = active.isPanelOnlyMode()
+                    ? RtDetrLiveBridge.updateEditableManualOverlayMask(
+                            active.target, active.getPanelMaskBounds(), active.getDraftPageMask())
+                    : active.target == null
                     ? RtDetrLiveBridge.updateEditableCurrentPageBubbleMask(active.getDraftPageMask())
                     : RtDetrLiveBridge.updateEditablePageBubbleMask(
                             active.target, active.getDraftPageMask());
@@ -1313,6 +1358,7 @@ public final class TranslationRegionEditor {
         private final Paint cursorPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private Bitmap preview;
         private boolean pageMode;
+        private final boolean panelOnlyMode;
         private boolean eraseMode;
         private boolean drawing;
         private boolean strokeChanged;
@@ -1350,11 +1396,18 @@ public final class TranslationRegionEditor {
 
         MaskEditorOverlay(Context context, State state, Object target, Rect bounds, byte[] mask,
                 Rect pageBounds, byte[] pageMask) {
-            this(context, state, target, bounds, mask, pageBounds, pageMask, false);
+            this(context, state, target, bounds, mask, pageBounds, pageMask, false, false);
         }
 
         MaskEditorOverlay(Context context, State state, Object target, Rect bounds, byte[] mask,
                 Rect pageBounds, byte[] pageMask, boolean startInPageMode) {
+            this(context, state, target, bounds, mask, pageBounds, pageMask,
+                    startInPageMode, false);
+        }
+
+        MaskEditorOverlay(Context context, State state, Object target, Rect bounds, byte[] mask,
+                Rect pageBounds, byte[] pageMask, boolean startInPageMode,
+                boolean panelOnlyMode) {
             super(context);
             this.state = state;
             this.target = target;
@@ -1365,6 +1418,7 @@ public final class TranslationRegionEditor {
             this.maskBounds = new Rect(startInPageMode ? pageBounds : bounds);
             this.draftMask = startInPageMode ? pageMask.clone() : mask.clone();
             this.pageMode = startInPageMode;
+            this.panelOnlyMode = panelOnlyMode;
             this.barHeight = dp(context, 64f);
             this.topBarHeight = dp(context, 48f);
             this.savedScaleX = state.content.getScaleX();
@@ -1393,6 +1447,8 @@ public final class TranslationRegionEditor {
         }
 
         byte[] getDraftPageMask() { return pageDraftMask.clone(); }
+        boolean isPanelOnlyMode() { return panelOnlyMode; }
+        Rect getPanelMaskBounds() { return new Rect(pageBounds); }
 
         private int undoLimit() {
             int length = pageDraftMask.length;
@@ -1448,7 +1504,7 @@ public final class TranslationRegionEditor {
         }
 
         private void switchScope(boolean toPage) {
-            if (pageMode == toPage) return;
+            if (panelOnlyMode || pageMode == toPage) return;
             if (!pageMode) mergeVisibleDraftIntoPage();
             pageMode = toPage;
             refreshVisibleDraftFromPage();
@@ -1627,6 +1683,22 @@ public final class TranslationRegionEditor {
         }
 
         private void drawScopeControls(Canvas canvas) {
+            if (panelOnlyMode) {
+                float buttonWidth = dp(getContext(), 132f);
+                float buttonHeight = dp(getContext(), 32f);
+                float left = (getWidth() - buttonWidth) * 0.5f;
+                float top = dp(getContext(), 7f);
+                RectF panel = new RectF(left, top, left + buttonWidth, top + buttonHeight);
+                buttonPaint.setColor(0xFF167A55);
+                canvas.drawRoundRect(panel, dp(getContext(), 7f), dp(getContext(), 7f), buttonPaint);
+                drawButtonText(canvas, panel, "Маска панели");
+                RectF fit = new RectF(getWidth() - dp(getContext(), 106f), top,
+                        getWidth() - dp(getContext(), 8f), top + buttonHeight);
+                buttonPaint.setColor(0xFF444444);
+                canvas.drawRoundRect(fit, dp(getContext(), 7f), dp(getContext(), 7f), buttonPaint);
+                drawButtonText(canvas, fit, "По размеру");
+                return;
+            }
             float buttonWidth = dp(getContext(), 108f);
             float buttonHeight = dp(getContext(), 32f);
             float gap = dp(getContext(), 6f);
@@ -1838,6 +1910,9 @@ public final class TranslationRegionEditor {
         }
 
         private int topControlAt(float x) {
+            if (panelOnlyMode) {
+                return x >= getWidth() - dp(getContext(), 106f) ? 2 : -1;
+            }
             float buttonWidth = dp(getContext(), 108f);
             float gap = dp(getContext(), 6f);
             float totalWidth = buttonWidth * 2f + gap;

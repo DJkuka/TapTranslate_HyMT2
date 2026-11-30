@@ -9,6 +9,7 @@ import android.util.Log;
 import java.lang.reflect.Field;
 import java.lang.reflect.Constructor;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -68,7 +69,10 @@ public final class RtDetrLiveBridge {
     // disappear after a renderer pass if its temporary overlay models are released.
     private static volatile List<DetectedRegion> SCREENSHOT_BUBBLE_MASKS =
             Collections.emptyList();
-    // Reuse one cropped mask while the overlay remains attached to the same OCR frame/bubble.
+    private static final int MAX_MANUAL_MASK_PIXELS = 16_000_000;
+    private static final Map<Object, DetectedRegion> MANUAL_OVERLAY_MASKS =
+            Collections.synchronizedMap(new WeakHashMap<Object, DetectedRegion>());
+    // Reuse one cropped mask while the overlay remains attached to the same OCR frame/bubble;
     private static final Map<Object, List<DetectedRegion>> OVERLAY_MASK_SOURCES =
             Collections.synchronizedMap(new WeakHashMap<Object, List<DetectedRegion>>());
     private static final Map<Object, String> OVERLAY_MASK_KEYS =
@@ -104,6 +108,102 @@ public final class RtDetrLiveBridge {
     private static volatile Context pageMaskContext;
 
     private RtDetrLiveBridge() {}
+
+    public static void registerManualMaskOverlay(Object overlay) {
+        if (overlay == null) return;
+        Rect bounds = readOverlayBounds(overlay);
+        if (bounds == null) {
+            Log.w(TAG, "Cannot register a manual panel mask: invalid bounds");
+            return;
+        }
+        int width = bounds.width();
+        int height = bounds.height();
+        long pixelCount = (long) width * height;
+        if (width <= 0 || height <= 0 || pixelCount > MAX_MANUAL_MASK_PIXELS) {
+            Log.w(TAG, "Cannot register a manual panel mask: dimensions=" + width + "x" + height);
+            return;
+        }
+        byte[] pixels = new byte[(int) pixelCount];
+        Arrays.fill(pixels, (byte) 0xff);
+        DetectedRegion region = new DetectedRegion(
+                "manual:overlay-mask:" + Integer.toHexString(System.identityHashCode(overlay)),
+                OcrRegionKind.PAGE_BUBBLE_MASK, bounds, 1.0f,
+                null, null, pixels, width, height);
+        DetectedRegion previous = MANUAL_OVERLAY_MASKS.put(overlay, region);
+        BubbleTextLayout.invalidateMaskCaches(previous);
+        OVERLAY_IS_BUBBLE.put(overlay, Boolean.FALSE);
+        OVERLAY_IS_FREE_TEXT.put(overlay, Boolean.TRUE);
+        OVERLAY_BUBBLE_MASKS.remove(overlay);
+        OVERLAY_MASK_SOURCES.remove(overlay);
+        OVERLAY_MASK_KEYS.remove(overlay);
+        OVERLAY_FREE_EXCLUSION_MASKS.remove(overlay);
+        FORCED_FREE_TEXT_OCCLUSION_MASKS.remove(overlay);
+        Log.i(TAG, "Registered independent panel mask: " + width + "x" + height);
+    }
+
+    public static void removeManualMaskOverlay(Object overlay) {
+        if (overlay == null) return;
+        BubbleTextLayout.invalidateMaskCaches(MANUAL_OVERLAY_MASKS.remove(overlay));
+        OVERLAY_IS_BUBBLE.remove(overlay);
+        OVERLAY_IS_FREE_TEXT.remove(overlay);
+        OVERLAY_BUBBLE_MASKS.remove(overlay);
+        OVERLAY_MASK_SOURCES.remove(overlay);
+        OVERLAY_MASK_KEYS.remove(overlay);
+        OVERLAY_FREE_EXCLUSION_MASKS.remove(overlay);
+        FORCED_FREE_TEXT_OCCLUSION_MASKS.remove(overlay);
+        FORCED_FREE_TEXT.remove(overlay);
+        BUBBLE_TEXT_TRANSFORMS.remove(overlay);
+        FREE_TEXT_ALPHA_OVERRIDES.remove(overlay);
+    }
+
+    public static boolean isManualMaskOverlay(Object overlay) {
+        return getManualOverlayMask(overlay) != null;
+    }
+
+    private static DetectedRegion getManualOverlayMask(Object overlay) {
+        if (overlay == null) return null;
+        Rect bounds = readOverlayBounds(overlay);
+        if (bounds == null) return null;
+        synchronized (MANUAL_OVERLAY_MASKS) {
+            DetectedRegion current = MANUAL_OVERLAY_MASKS.get(overlay);
+            if (current == null) return null;
+            Rect oldBounds = current.getBounds();
+            if (oldBounds.equals(bounds)) return current;
+            int oldWidth = current.getMaskWidth();
+            int oldHeight = current.getMaskHeight();
+            int newWidth = bounds.width();
+            int newHeight = bounds.height();
+            long pixelCount = (long) newWidth * newHeight;
+            byte[] oldPixels = current.maskDataView();
+            if (oldWidth <= 0 || oldHeight <= 0 || oldPixels == null
+                    || oldPixels.length != oldWidth * oldHeight
+                    || newWidth <= 0 || newHeight <= 0
+                    || pixelCount > MAX_MANUAL_MASK_PIXELS) {
+                Log.w(TAG, "Manual panel mask geometry update rejected: " + bounds.flattenToString());
+                return null;
+            }
+            byte[] resized = new byte[(int) pixelCount];
+            for (int y = 0; y < newHeight; y++) {
+                int sourceY = Math.min(oldHeight - 1,
+                        (int) ((long) y * oldHeight / newHeight));
+                int sourceRow = sourceY * oldWidth;
+                int targetRow = y * newWidth;
+                for (int x = 0; x < newWidth; x++) {
+                    int sourceX = Math.min(oldWidth - 1,
+                            (int) ((long) x * oldWidth / newWidth));
+                    resized[targetRow + x] = oldPixels[sourceRow + sourceX];
+                }
+            }
+            DetectedRegion replacement = new DetectedRegion(
+                    current.getId(), OcrRegionKind.PAGE_BUBBLE_MASK, bounds,
+                    current.getConfidence(), null, null, resized, newWidth, newHeight);
+            MANUAL_OVERLAY_MASKS.put(overlay, replacement);
+            BubbleTextLayout.invalidateMaskCaches(current);
+            Log.i(TAG, "Manual panel mask followed panel geometry: "
+                    + oldWidth + "x" + oldHeight + " -> " + newWidth + "x" + newHeight);
+            return replacement;
+        }
+    }
 
     private static void publishScreenshotBubbleMasks(List<DetectedRegion> masks) {
         if (masks == null || masks.isEmpty()) {
@@ -753,11 +853,8 @@ public final class RtDetrLiveBridge {
         }
         final List<DetectedRegion> regions;
         synchronized (LOCK) {
-            regions = ACTIVE_REGIONS.get(owner);
-        }
-        if (regions == null || regions.isEmpty()) {
-            publishScreenshotBubbleMasks(Collections.emptyList());
-            return;
+            List<DetectedRegion> active = ACTIVE_REGIONS.get(owner);
+            regions = active == null ? Collections.<DetectedRegion>emptyList() : active;
         }
 
         try {
@@ -778,6 +875,21 @@ public final class RtDetrLiveBridge {
                     OVERLAY_MASK_KEYS.remove(group);
                     OVERLAY_FREE_EXCLUSION_MASKS.remove(group);
                     FORCED_FREE_TEXT_OCCLUSION_MASKS.remove(group);
+                    underlays.add(group);
+                    continue;
+                }
+
+                DetectedRegion manualMask = getManualOverlayMask(group);
+                if (manualMask != null) {
+                    OVERLAY_IS_BUBBLE.put(group, Boolean.FALSE);
+                    OVERLAY_IS_FREE_TEXT.put(group, Boolean.TRUE);
+                    OVERLAY_BUBBLE_MASKS.remove(group);
+                    OVERLAY_MASK_SOURCES.remove(group);
+                    OVERLAY_MASK_KEYS.remove(group);
+                    OVERLAY_FREE_EXCLUSION_MASKS.remove(group);
+                    FORCED_FREE_TEXT_OCCLUSION_MASKS.remove(group);
+                    screenshotMasks.add(manualMask);
+                    bubbleMasksReady++;
                     underlays.add(group);
                     continue;
                 }
@@ -886,6 +998,16 @@ public final class RtDetrLiveBridge {
     /** Re-associate an automatic panel with the current OCR frame on every render. */
     public static void refreshOverlayAssociation(Object overlay) {
         if (overlay == null) return;
+        if (getManualOverlayMask(overlay) != null) {
+            OVERLAY_IS_BUBBLE.put(overlay, Boolean.FALSE);
+            OVERLAY_IS_FREE_TEXT.put(overlay, Boolean.TRUE);
+            OVERLAY_BUBBLE_MASKS.remove(overlay);
+            OVERLAY_MASK_SOURCES.remove(overlay);
+            OVERLAY_MASK_KEYS.remove(overlay);
+            OVERLAY_FREE_EXCLUSION_MASKS.remove(overlay);
+            FORCED_FREE_TEXT_OCCLUSION_MASKS.remove(overlay);
+            return;
+        }
         if (enforceForcedFreeText(overlay)) return;
         Rect bounds = readOverlayBounds(overlay);
         if (bounds == null) return;
@@ -1257,6 +1379,7 @@ public final class RtDetrLiveBridge {
             android.text.TextPaint paint, float minTextSize, float maxTextSize, int padding) {
         if (canvas == null || overlay == null || text == null || paint == null) return false;
         try {
+            if (getManualOverlayMask(overlay) != null) return false;
             if (enforceForcedFreeText(overlay)) return false;
             refreshOverlayAssociation(overlay);
             DetectedRegion region = OVERLAY_BUBBLE_MASKS.get(overlay);
@@ -1288,13 +1411,20 @@ public final class RtDetrLiveBridge {
             float minTextSize, float maxTextSize, int padding) {
         if (canvas == null || overlay == null || text == null || paint == null || text.length() == 0) return false;
         try {
-            // The checkbox wins over detector output on every draw, including
-            // after the panel has been moved over or across a speech balloon.
-            // Do not let a stale bubble classification route it back to BubbleTextLayout.
             boolean forcedFreeText = enforceForcedFreeText(overlay);
+            DetectedRegion manualMask = getManualOverlayMask(overlay);
+            if (manualMask != null) {
+                Rect manualBounds = readOverlayBounds(overlay);
+                if (manualBounds == null) return false;
+                float[] manualTransform = BUBBLE_TEXT_TRANSFORMS.get(overlay);
+                if (manualTransform == null) manualTransform = new float[] {0f, 0f, 1f, 1f, 0f};
+                return drawFreeTextWithManualMask(canvas, manualMask, manualBounds,
+                        text, paint, minTextSize, maxTextSize, padding,
+                        manualTransform[0], manualTransform[1], manualTransform[2],
+                        manualTransform.length > 3 ? manualTransform[3] : 1.0f,
+                        manualTransform.length > 4 ? manualTransform[4] : 0f);
+            }
             if (!forcedFreeText) refreshOverlayAssociation(overlay);
-            // Free-text blocks are independent rectangles. Do not associate them
-            // with BubblePop masks or speech-balloon contours during drawing.
             Boolean bubble = OVERLAY_IS_BUBBLE.get(overlay);
             if (Boolean.TRUE.equals(bubble)) return false;
             Rect bounds = readOverlayBounds(overlay);
@@ -1314,6 +1444,44 @@ public final class RtDetrLiveBridge {
         } catch (Throwable error) {
             Log.w(TAG, "Free-text layout failed; rectangular host layout retained", error);
             return false;
+        }
+    }
+
+    private static boolean drawFreeTextWithManualMask(
+            android.graphics.Canvas canvas, DetectedRegion region, Rect bounds,
+            CharSequence text, android.text.TextPaint paint,
+            float minTextSize, float maxTextSize, int padding,
+            float offsetX, float offsetY, float fontScale, float lineSpacing,
+            float rotationDegrees) {
+        if (region == null || bounds == null || !region.getBounds().equals(bounds)
+                || region.maskDataView() == null) return false;
+        Bitmap maskBitmap = BubbleTextLayout.getMaskBitmap(region);
+        if (maskBitmap == null || maskBitmap.isRecycled()) return false;
+        android.graphics.Paint maskPaint = new android.graphics.Paint(
+                android.graphics.Paint.FILTER_BITMAP_FLAG);
+        maskPaint.setXfermode(new android.graphics.PorterDuffXfermode(
+                android.graphics.PorterDuff.Mode.DST_IN));
+        int layer = canvas.saveLayer(new android.graphics.RectF(bounds), null);
+        try {
+            int textSave = canvas.save();
+            if (Math.abs(rotationDegrees) > 0.01f) {
+                canvas.rotate(rotationDegrees, bounds.exactCenterX(), bounds.exactCenterY());
+            }
+            boolean drawn = BubbleTextLayout.draw(canvas, region.maskDataView(),
+                    region.getMaskWidth(), region.getMaskHeight(), bounds, bounds,
+                    text, paint, minTextSize, maxTextSize, padding,
+                    true, offsetX, offsetY, fontScale, lineSpacing, false);
+            if (!drawn) {
+                drawn = FreeTextLayout.draw(canvas, bounds, text, paint,
+                        minTextSize, maxTextSize, padding, offsetX, offsetY,
+                        fontScale, lineSpacing, 0f);
+            }
+            canvas.restoreToCount(textSave);
+            if (drawn) canvas.drawBitmap(maskBitmap, bounds.left, bounds.top, maskPaint);
+            return drawn;
+        } finally {
+            canvas.restoreToCount(layer);
+            maskPaint.setXfermode(null);
         }
     }
 
@@ -1383,6 +1551,14 @@ public final class RtDetrLiveBridge {
     public static boolean drawBubbleBackground(android.graphics.Canvas canvas, Object overlay,
             float radius, android.graphics.Paint paint) {
         try {
+            DetectedRegion manualMask = getManualOverlayMask(overlay);
+            Rect manualBounds = readOverlayBounds(overlay);
+            if (manualMask != null && manualBounds != null
+                    && manualMask.getBounds().equals(manualBounds)) {
+                return BubbleTextLayout.drawClippedBackground(canvas, manualMask,
+                        manualBounds.left, manualBounds.top, manualBounds.right,
+                        manualBounds.bottom, radius, radius, paint);
+            }
             // The host paints the fill before drawing text. Refresh the shape here,
             // not later in drawBubbleText(), so the fill gets the same contour.
             // Forced free text is a strict rectangular-background mode. Return
@@ -1411,6 +1587,8 @@ public final class RtDetrLiveBridge {
 
     public static boolean hasBubbleMask(Object overlay) {
         if (overlay == null) return false;
+        DetectedRegion manual = getManualOverlayMask(overlay);
+        if (manual != null && manual.maskDataView() != null) return true;
         refreshOverlayAssociation(overlay);
         DetectedRegion region = OVERLAY_BUBBLE_MASKS.get(overlay);
         return region != null && region.maskDataView() != null;
@@ -1418,6 +1596,8 @@ public final class RtDetrLiveBridge {
 
     public static Rect getEditableBubbleMaskBounds(Object overlay) {
         if (overlay == null) return null;
+        DetectedRegion manual = getManualOverlayMask(overlay);
+        if (manual != null) return manual.getBounds();
         refreshOverlayAssociation(overlay);
         DetectedRegion region = OVERLAY_BUBBLE_MASKS.get(overlay);
         return region == null ? null : region.getBounds();
@@ -1425,15 +1605,36 @@ public final class RtDetrLiveBridge {
 
     public static byte[] getEditableBubbleMaskData(Object overlay) {
         if (overlay == null) return null;
+        DetectedRegion manual = getManualOverlayMask(overlay);
+        if (manual != null) return manual.getMaskData();
         refreshOverlayAssociation(overlay);
         DetectedRegion region = OVERLAY_BUBBLE_MASKS.get(overlay);
         return region == null ? null : region.getMaskData();
+    }
+
+    public static boolean updateEditableManualOverlayMask(
+            Object overlay, Rect expectedBounds, byte[] editedMask) {
+        if (overlay == null || expectedBounds == null || editedMask == null) return false;
+        DetectedRegion manual = getManualOverlayMask(overlay);
+        if (manual == null || !manual.getBounds().equals(expectedBounds)
+                || editedMask.length != manual.getMaskWidth() * manual.getMaskHeight()) {
+            Log.w(TAG, "Manual panel mask edit rejected: panel geometry changed");
+            return false;
+        }
+        if (!manual.replaceMaskData(editedMask)) return false;
+        BubbleTextLayout.invalidateMaskCaches(manual);
+        Log.i(TAG, "Independent manual panel mask applied: "
+                + manual.getMaskWidth() + "x" + manual.getMaskHeight());
+        return true;
     }
 
     /** Apply edits to the current page mask and regenerate every local crop derived from it. */
     public static boolean updateEditableBubbleMask(Object overlay, Rect expectedBounds,
             byte[] editedLocalMask) {
         if (overlay == null || expectedBounds == null || editedLocalMask == null) return false;
+        if (getManualOverlayMask(overlay) != null) {
+            return updateEditableManualOverlayMask(overlay, expectedBounds, editedLocalMask);
+        }
         refreshOverlayAssociation(overlay);
         DetectedRegion local = OVERLAY_BUBBLE_MASKS.get(overlay);
         List<DetectedRegion> source = OVERLAY_MASK_SOURCES.get(overlay);
