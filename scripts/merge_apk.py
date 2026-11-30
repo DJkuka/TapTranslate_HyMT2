@@ -1144,8 +1144,12 @@ def patch_font_manager_resources(base: Path) -> None:
         # the first unused entry in the existing "id" type range instead of
         # assuming a hard-coded resource number is free.
         used_ids = set(re.findall(r'<public\s+type="id"[^>]*\bid="(0x[0-9a-fA-F]+)"', public_text))
-        candidate = 0x7f0a0000
-        while f"0x{candidate:08x}" in used_ids and candidate <= 0x7f0affff:
+        # 0x7f0a04f5..0x7f0a04fa are reserved by the region-editor
+        # controls added later in patch_translation_region_editor().
+        reserved_ids = {f"0x{value:08x}" for value in range(0x7f0a04f5, 0x7f0a04fb)}
+        candidate = 0x7f0a04fb
+        while (f"0x{candidate:08x}" in used_ids
+               or f"0x{candidate:08x}" in reserved_ids) and candidate <= 0x7f0affff:
             candidate += 1
         if candidate > 0x7f0affff:
             raise RuntimeError("No free resource IDs remain in the host id range")
