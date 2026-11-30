@@ -1143,7 +1143,7 @@ def patch_font_manager_resources(base: Path) -> None:
         # The host APK's resource table already occupies the nearby IDs. Pick
         # the first unused entry in the existing "id" type range instead of
         # assuming a hard-coded resource number is free.
-        used_ids = set(re.findall(r'<public\\s+type="id"[^>]*\\bid="(0x[0-9a-fA-F]+)"', public_text))
+        used_ids = set(re.findall(r'<public\s+type="id"[^>]*\bid="(0x[0-9a-fA-F]+)"', public_text))
         candidate = 0x7f0a0000
         while f"0x{candidate:08x}" in used_ids and candidate <= 0x7f0affff:
             candidate += 1
@@ -1156,7 +1156,7 @@ def patch_font_manager_resources(base: Path) -> None:
         if len(indexes) != 1:
             raise RuntimeError("Could not locate OCR row public ID")
         lines.insert(indexes[0] + 1,
-                     f'    <public type="id" name="{FONT_MANAGER_ROW_ID_NAME}" id="{FONT_MANAGER_ROW_ID}" />\\n')
+                     f'    <public type="id" name="{FONT_MANAGER_ROW_ID_NAME}" id="{FONT_MANAGER_ROW_ID}" />\n')
         public.write_text("".join(lines), encoding="utf-8")
 
     if FONT_MANAGER_ROW_ID_NAME not in layout.read_text(encoding="utf-8"):
