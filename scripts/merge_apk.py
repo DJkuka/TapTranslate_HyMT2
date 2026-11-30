@@ -2080,6 +2080,75 @@ def patch_font_display_names(base: Path) -> None:
     adapter.write_text(adapter_text, encoding="utf-8")
     print("Font picker keeps all " + str(len(pairs)) + " original asset IDs; friendly labels are display-only")
 
+
+def patch_global_custom_fonts(base: Path) -> None:
+    """Expose imported fonts in the main HAWK_FONT_FULL picker and load them globally."""
+    loader_matches = list(base.glob("smali*/ca/b2.smali"))
+    if len(loader_matches) != 1:
+        raise RuntimeError(
+            "Expected exactly one host Typeface loader ca/b2.smali, found "
+            + str(len(loader_matches))
+        )
+    loader = loader_matches[0]
+    loader_text = loader.read_text(encoding="utf-8")
+    method_start = loader_text.find(
+        ".method public static h(Landroid/content/Context;Ljava/lang/String;)Landroid/graphics/Typeface;"
+    )
+    method_end = loader_text.find(".end method", method_start)
+    if method_start < 0 or method_end < 0:
+        raise RuntimeError("Could not isolate the host global Typeface loader ca/b2.h")
+    method = loader_text[method_start:method_end]
+    if "PanelFontStore;->loadCustomTypeface" not in method:
+        anchor = '    const-string v0, "fonts/"'
+        if method.count(anchor) != 1:
+            raise RuntimeError("Could not locate the built-in font loading path in ca/b2.h")
+        custom_load = """    const-string v0, "custom:"
+    invoke-virtual {p1, v0}, Ljava/lang/String;->startsWith(Ljava/lang/String;)Z
+    move-result v0
+    if-eqz v0, :hymt_builtin_font
+
+    const/4 v0, 0x7
+    invoke-virtual {p1, v0}, Ljava/lang/String;->substring(I)Ljava/lang/String;
+    move-result-object v0
+    invoke-static {p0, v0}, Lcom/tap_to_translate/snap_translate/hymt2/PanelFontStore;->loadCustomTypeface(Landroid/content/Context;Ljava/lang/String;)Landroid/graphics/Typeface;
+    move-result-object p0
+    return-object p0
+
+    :hymt_builtin_font
+"""
+        method = method.replace(anchor, custom_load + anchor, 1)
+        loader_text = loader_text[:method_start] + method + loader_text[method_end:]
+        loader.write_text(loader_text, encoding="utf-8")
+
+    picker_matches = list(base.glob("smali*/sh/d.smali"))
+    if len(picker_matches) != 1:
+        raise RuntimeError(
+            "Expected exactly one main font picker listener sh/d.smali, found "
+            + str(len(picker_matches))
+        )
+    picker = picker_matches[0]
+    picker_text = picker.read_text(encoding="utf-8")
+    append_anchor = (
+        "    invoke-static {v6, v7}, "
+        "Ljava/util/Collections;->addAll(Ljava/util/Collection;[Ljava/lang/Object;)Z"
+    )
+    if "PanelFontStore;->appendCustomFontIds" not in picker_text:
+        if picker_text.count(append_anchor) != 1:
+            raise RuntimeError("Could not locate built-in font list construction in sh/d.smali")
+        append_code = append_anchor + """
+    
+    invoke-virtual {v0}, Landroid/app/Dialog;->getContext()Landroid/content/Context;
+    move-result-object v7
+    invoke-static {v7, v6}, Lcom/tap_to_translate/snap_translate/hymt2/PanelFontStore;->appendCustomFontIds(Landroid/content/Context;Ljava/util/List;)V"""
+        picker_text = picker_text.replace(append_anchor, append_code, 1)
+        picker.write_text(picker_text, encoding="utf-8")
+
+    if "PanelFontStore;->loadCustomTypeface" not in loader.read_text(encoding="utf-8"):
+        raise RuntimeError("Global font loader did not receive the custom-font branch")
+    if "PanelFontStore;->appendCustomFontIds" not in picker.read_text(encoding="utf-8"):
+        raise RuntimeError("Main Settings font picker did not receive user font entries")
+    print("Added user fonts to the main default-font selector and host-wide Typeface loader.")
+
 def patch_max_font_size(base: Path) -> None:
     """Raise the translated-font size selector maximum from 40dp to 72dp."""
     target = base / "smali_classes3/mh/l.smali"
@@ -2562,6 +2631,7 @@ def main() -> int:
     patch_free_text_alpha_renderers(base)
     patch_fixed_font_size_renderers(base)
     patch_font_display_names(base)
+    patch_global_custom_fonts(base)
     patch_max_font_size(base)
     patch_home_ocr_quick_selector(base)
     patch_remove_nurik_attribution(base)

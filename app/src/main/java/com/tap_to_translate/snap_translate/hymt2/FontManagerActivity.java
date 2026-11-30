@@ -48,7 +48,7 @@ public final class FontManagerActivity extends Activity {
         page.addView(title);
 
         TextView description = new TextView(this);
-        description.setText("Добавляйте TTF и OTF из памяти устройства или облачного хранилища. Шрифты сохраняются в приложении и доступны в выборе шрифта панели. Встроенные шрифты защищены от удаления.");
+        description.setText("Добавляйте TTF и OTF из памяти устройства или облачного хранилища. Шрифты сохраняются в приложении и доступны как в основном выборе шрифта по умолчанию, так и в редакторе отдельных панелей. Встроенные шрифты защищены от удаления.");
         description.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         description.setPadding(0, dp(8), 0, dp(12));
         page.addView(description);

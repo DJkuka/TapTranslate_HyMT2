@@ -593,7 +593,14 @@ jobs:
           grep -q 'choosePanelFont' "$editor"
           grep -q 'PanelFontStore;->apply' "$renderer_f"
           grep -q 'PanelFontStore;->apply' "$renderer_g"
-          echo "Verified independent secure screenshot button, optional translation-layer composition, shared folder/numbered save path, and unchanged host icon gestures."
+          global_loader="$(find_one_smali ca/b2.smali)"
+          global_picker="$(find_one_smali sh/d.smali)"
+          display_names="$(find_one_smali com/tap_to_translate/snap_translate/hymt2/FontDisplayNames.smali)"
+          grep -q 'PanelFontStore;->loadCustomTypeface' "$global_loader"
+          grep -q 'PanelFontStore;->appendCustomFontIds' "$global_picker"
+          grep -q 'custom:' "$display_names"
+          grep -q 'appendCustomFontIds' "$fonts"
+          echo "Verified user fonts in the main default-font selector and global renderer."          echo "Verified independent secure screenshot button, optional translation-layer composition, shared folder/numbered save path, and unchanged host icon gestures."
       - name: Upload unsigned APK
         uses: actions/upload-artifact@v4
         with:

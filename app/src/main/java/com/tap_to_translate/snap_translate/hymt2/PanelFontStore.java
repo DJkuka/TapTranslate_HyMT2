@@ -162,6 +162,15 @@ public final class PanelFontStore {
         return result;
     }
 
+    /** Adds user fonts to the host-wide HAWK_FONT_FULL selector. */
+    public static void appendCustomFontIds(Context context, List<String> fontIds) {
+        if (context == null || fontIds == null) return;
+        for (CustomFont font : listCustomFonts(context)) {
+            String id = "custom:" + font.fileName;
+            if (!fontIds.contains(id)) fontIds.add(id);
+        }
+    }
+
     /** Imports and validates a TTF/OTF file into app-private storage. */
     public static String importCustomFont(Context context, Uri uri) throws Exception {
         if (context == null || uri == null) {

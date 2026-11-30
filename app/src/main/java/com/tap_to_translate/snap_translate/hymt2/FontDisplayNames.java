@@ -71,6 +71,13 @@ public final class FontDisplayNames {
 
     public static String displayName(String value) {
         if (value == null) return "";
+        if (value.startsWith("custom:")) {
+            String name = value.substring(7);
+            int dot = name.lastIndexOf('.');
+            if (dot > 0) name = name.substring(0, dot);
+            name = name.replace('_', ' ');
+            return name + " · пользовательский";
+        }
         String mapped = NAMES.get(value);
         return mapped == null ? value : mapped;
     }
