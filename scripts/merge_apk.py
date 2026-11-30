@@ -151,7 +151,7 @@ PROFILE_ROW_ID_NAME = "display_profiles_row"
 PROFILE_ROW_ID = "0x7f0a04f3"
 FONT_MANAGER_ACTIVITY = "com.tap_to_translate.snap_translate.hymt2.FontManagerActivity"
 FONT_MANAGER_ROW_ID_NAME = "font_manager_row"
-FONT_MANAGER_ROW_ID = "0x7f0a04f4"
+FONT_MANAGER_ROW_ID = "0x7f0a04f5"
 PADDLE_OCR_NAME = "PP-OCRv6 (Comics)"
 MLKIT_OCR_NAME = "ML Kit (Device Text Recognition)"
 

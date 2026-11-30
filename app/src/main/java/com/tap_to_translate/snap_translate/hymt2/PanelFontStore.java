@@ -115,7 +115,8 @@ public final class PanelFontStore {
         if (region == null) return rendererText;
         String original = rendererText == null ? "" : rendererText.toString();
         try {
-            Field textField = region.getClass().getField("b");
+            Field textField = region.getClass().getDeclaredField("b");
+            textField.setAccessible(true);
             Object value = textField.get(region);
             if (value instanceof String) original = (String) value;
         } catch (Throwable error) {
