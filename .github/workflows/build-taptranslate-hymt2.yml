@@ -637,3 +637,29 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # Publish a separate prerelease for the custom-font manager checkpoint.
+      # This does not alter or replace the earlier manual screenshot crop release.
+      - name: Publish font manager interim prerelease
+        if: github.ref == 'refs/heads/floating-screenshot-button' && contains(github.event.head_commit.message, '[release-font-manager]')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.125-font-manager-preview
+          target_commitish: ${{ github.sha }}
+          name: TapTranslate 1.125 — User font manager (interim preview)
+          body: |
+            Intermediate unsigned APK release for the custom-font manager and global default-font selector.
+
+            - Import custom TTF/OTF fonts into the app's private font library.
+            - Select user fonts as the global default or as an individual panel font.
+            - Fonts without Cyrillic glyphs are not automatically replaced; the manager indicates the missing glyph coverage.
+            - This is a preview checkpoint intended for device testing.
+
+            Source branch: floating-screenshot-button
+            Commit: ${{ github.sha }}
+          draft: false
+          prerelease: true
+          make_latest: false
+          fail_on_unmatched_files: true
+          files: build/out/TapTranslate_1.125_FontFit_AutoFill_HyMT2_Vulkan_unsigned.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
